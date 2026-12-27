@@ -104,6 +104,12 @@ null sink выгружен.
 - `blood-tray.py`: retry регистрации у StatusNotifierWatcher и повторная
   регистрация при его перезапуске (после boot вотчер поднимался позже трея —
   иконки не было).
+- OSD (2026-12-27): `deploy/blood-overlay.py` (GTK4 layer-shell, cairo) —
+  спавн асинхронный, на путь `hotkey→Ready` не влияет; во время сессии
+  PSS ~47 МБ / RSS ~110 МБ (замер `smaps_rollup`, fake-сессия), после `C`
+  процесс выходит. Живой прогон (null-sink): hotkey→Ready 523 мс,
+  toggle_handle 15 мс, stop→paste 34 мс, `mic_chunks=32`, вставка/буфер
+  `clipboard_owned=true` (ПОДТВЕРЖДЕНО journal + скриншоты `grim`).
 - Зомби-потомки `foot`/`wl-copy` пожинаются `waitpid(-1, WNOHANG)` после
   сессии. Важно: `std.sys.wait_no_reap` — это WNOWAIT (не пожинает!) и в
   цикле давал вечный busy-loop: демон зависал после первой сессии

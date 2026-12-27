@@ -620,23 +620,49 @@ Blood requires Clang 16+»). Причина: без компилятора `bloo
   `src/mic.blood:77-90`, `src/alsa.blood`, `package.blood` (`ffi.symbols`).
 - Экспорт `snd_pcm_start` в `/usr/lib/libasound.so.2` подтверждён `nm -D`.
 
-### 9.3 UiBridge / TUI
+### 9.3 UiBridge / OSD
 
-- TUI-процесс: `foot --app-id=blood-dictation-tui <self> --tui <sock>`,
+- OSD-процесс (2026-12-27): `python3 <repo>/deploy/blood-overlay.py <sock>`,
+  запускается из `UiBridge.spawn` (путь — `overlay_script_path(self_path)`),
   сокет `$XDG_RUNTIME_DIR/blood-dictation-tui-<pid демона>` (0600),
-  attach-байт `'A'` ≤500 мс (`src/uibridge.blood`, `src/ui.blood`).
-- Протокол демон→TUI: `'S' state:u8 len:u32le text` (снапшот),
+  attach-байт `'A'`, attach ленивый (`tick`) ≤ `UI_ATTACH_READ_MS`.
+  Источник: `src/uibridge.blood`, `deploy/blood-overlay.py`.
+- Протокол демон→OSD: `'S' state:u8 len:u32le text` (снапшот),
   `'I'/'D'/'E' len:u32le text` (interim/document/error),
-  `'C' len:u32le ""` (close). TUI→демон: `'A'`; выход TUI = hangup
-  (ранний ack для error-dwell). Источник: `src/uibridge.blood:11-20`,
-  `src/ui.blood:71-84`.
-- Окно TUI в Hyprland 0.56 (Lua):
+  `'L' level:u8` (RMS микрофона 0..255, 2 байта; `pcm_level_rms`:
+  `isqrt(sum(x^2)/N)*64/256`, насыщение на ~3% шкалы),
+  `'C' len:u32le ""` (close). OSD→демон: `'A'`; выход OSD = hangup
+  (ранний ack для error-dwell). Источник: `src/uibridge.blood`,
+  `src/main.blood`, `src/ui.blood`.
+- Вид оверлея (ПОДТВЕРЖДЕНО живыми скриншотами `grim` 2026-12-27):
+  GTK4 + gtk4-layer-shell (`LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so.0`,
+  `GSK_RENDERER=cairo`), слой `overlay`, якорь снизу по центру, margin 67px,
+  `keyboard_mode = none`, namespace `blood-dictation-overlay`; карточка
+  184px (пилюля) / 216px (работа без текста) / 392px (открытая панель),
+  база 40px, текст-кап 64px, скругления 24/16px; цвета из
+  `~/.local/state/omarchy/current/theme/colors.toml` (фон `#1a1b26`,
+  текст `#a9b1d6`, акцент `#7aa2f7`, рамка `#292e42`, ошибка `#f7768e`).
+  Память процесса оверлея: PSS ~47 МБ / RSS ~110 МБ на время сессии, затем
+  процесс выходит. Источник: `deploy/blood-overlay.py`, замер
+  `/proc/<pid>/smaps_rollup`, `hyprctl layers -j`.
+- Отмена (2026-12-27): клик по ✕ в оверлее (Gtk.GestureClick + hover) шлёт
+  `CANCEL_BYTE = 0x02` в основной сокет демона (`$XDG_RUNTIME_DIR/blood-dictation.sock`)
+  и получает байт состояния; `daemon_serve_toggle` различает `0x01` (Toggle)
+  и `0x02` (Cancel); CLI `--cancel` — тот же байт. `DaemonEvent.Cancel`:
+  Idle→Idle, Connecting/Recording/Finalizing→Idle; эффекты — закрыть
+  микрофон, очистить target, `UiBridge.close()` без error-dwell и без
+  вставки/копирования. ПОДТВЕРЖДЕНО: CLI `--cancel` на RECORDING-сессии
+  (журнал `cancel state=IDLE`, `session end state=IDLE`, буфер не тронут —
+  `SENTINEL` остался) и реальный клик через виртуальный указатель по
+  layer-surface (оверлей закрылся, журнал `cancel state=IDLE`). Источник:
+  `src/daemon.blood`, `src/main.blood`, `deploy/blood-overlay.py`,
+  `src/daemon_tests.blood` (58/58).
+- Legacy TUI (`src/ui.blood --tui`, `foot --app-id=blood-dictation-tui`):
+  парсер кадров (вкл. `'L'`), компактный рендер `ui_live_excerpt`; правило
   `o.window("blood-dictation-tui", { no_focus = true, no_initial_focus = true,
-  float = true, size = "1000 200", move = "780 1173" })`
-  (`~/.config/hypr/hyprland.lua:38-44`) — маленький OSD внизу по центру
-  монитора 2560×1440; фокус не забирает (`hyprctl activewindow` при показе
-  TUI остаётся на целевом окне). Источник: живой снимок `grim` +
-  `hyprctl clients -j` (`[780,1173] [1000,200] float=True`).
+  float = true, size = "520 112", move = "1020 1261" })` в
+  `~/.config/hypr/hyprland.lua` оставлено для него и живым OSD не
+  используется. Источник: `src/ui.blood`, `~/.config/hypr/hyprland.lua`.
 
 ### 9.4 FocusGuard и Sink (доставка)
 
@@ -721,7 +747,7 @@ Blood requires Clang 16+»). Причина: без компилятора `bloo
 - Фильтры: `live_is_assistant_refusal` дополнен ассистентскими заготовками
   («I am ready to help…», «please provide the text…»); `live_is_non_speech`
   отбрасывает строки без букв/цифр (эмодзи `👁`/`👀`, знаки; VS16 не буква).
-  Источник: `src/live.blood`, `src/live_tests.blood` (52/52 passed).
+  Источник: `src/live.blood`, `src/live_tests.blood` (58/58 passed).
 - Reap потомков: `waitpid(-1, WNOHANG)`; `wait_no_reap` — WNOWAIT, в цикле
   давал busy-loop (ОПРОВЕРГНУТО). Источник: `src/main.blood`, journal 11:47.
 - Трей: retry каждые 2 с + `NameOwnerChanged` (вотчер поднимался позже трея).
@@ -729,6 +755,12 @@ Blood requires Clang 16+»). Причина: без компилятора `bloo
   `org.blood.Dictation/org/blood/Dictation`.
 - Сервер может закрыть сессию кодом `1011` (internal error Gemini) — наблюдено
   2026-12-27 11:46:50; это не ошибка клиентского транспорта; демон → IDLE.
+- OSD (2026-12-27): живой рендер перенесён в нативный GTK4 layer-shell
+  оверлей `deploy/blood-overlay.py` в стиле Handy (карточка, точка-пульс,
+  реактивная волна по RMS, таймер, ✕, текст курсивом с кареткой; цвета из
+  темы Omarchy); legacy `foot`-TUI и `ui_live_excerpt` остались для `--tui`.
+  Детали и замеры — §9.3. Источник: `deploy/blood-overlay.py`,
+  `src/uibridge.blood`, `src/main.blood`, `src/ui.blood`, `src/ui_tests.blood`.
 
 ## 10. Источники
 

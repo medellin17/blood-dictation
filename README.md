@@ -9,7 +9,10 @@
 ## Что умеет
 
 - Резидентный демон (`systemd --user`), в IDLE не жжёт CPU и почти не ест RAM.
-- Мини-OSD (`foot`, `no_focus` внизу экрана): состояние и предпросмотр текста.
+- OSD-оверлей в стиле Handy (GTK4 + layer-shell, внизу по центру): скруглённая
+  карточка-пилюля, пульсирующая точка, реактивная волна из уровня микрофона,
+  таймер, кликабельный ✕ (отмена без вставки), и только текущая фраза
+  курсивом; цвета — из темы Omarchy.
 - Вставка в исходное окно (`wl-copy` → возврат фокуса Hyprland → `Ctrl+V`),
   текст остаётся в буфере обмена; без целевого окна — копируется только в буфер.
 - Иконка в трее (`StatusNotifierItem`) с пунктом «Выйти из приложения».
@@ -23,8 +26,9 @@
    в `~/.config/systemd/user/`, создать
    `~/.config/systemd/user/blood-dictation.env` (0600) с `GEMINI_API_KEY=...`.
 3. `systemctl --user daemon-reload && systemctl --user enable --now blood-dictation blood-dictation-tray`.
-4. В `~/.config/hypr/bindings.lua` — `CTRL+SPACE` на `<path>/blood_dictation --toggle`,
-   в `hyprland.lua` — правило окна `blood-dictation-tui` (`no_focus`, OSD).
+4. В `~/.config/hypr/bindings.lua` — `CTRL+SPACE` на `<path>/blood_dictation --toggle`.
+   OSD рисуется layer-shell-оверлеем (`deploy/blood-overlay.py`, python3-gi +
+   gtk4 + gtk4-layer-shell), правило Hyprland для него не нужно.
 
 Подробности, диагностика и тестовый микрофон-риг — [OPERATIONS.md](OPERATIONS.md).
 
@@ -34,7 +38,7 @@
 blood check && blood lint && blood test && blood build -o blood_dictation
 ```
 
-Ожидаемо: `check` ok, `lint` exit 0 (7 accepted advice), `test` 52/52 passed.
+Ожидаемо: `check` ok, `lint` exit 0 (7 accepted advice), `test` 58/58 passed.
 
 ## Документация
 

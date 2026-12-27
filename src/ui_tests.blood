@@ -4,17 +4,43 @@
 /// — чистые функции.
 namespace blood_dictation
 
-test "tui renders state name and transcript text" {
-    let state: UiState = UiState { state_byte: 2u8, text: "привет мир", error: "", has_error: false }
+test "tui renders compact status and current phrase only" {
+    let state: UiState = UiState {
+        state_byte: 2u8,
+        text: "Первое длинное предложение остаётся в истории. Сейчас диктуется вот эта фраза",
+        error: "",
+        has_error: false,
+    }
     let app: tui.TestApp<UiMsg> = tui.TestApp.new<UiMsg>(80u16, 24u16)
     app.draw { mut v => ui_build(mut v, state.clone()) }
-    assert app.contains("Blood dictation")
     assert app.contains("RECORDING")
-    assert app.contains("привет мир")
+    assert !app.contains("Blood dictation")
+    assert app.contains("Сейчас диктуется вот эта фраза")
+    assert !app.contains("Первое длинное")
+}
+
+test "ui_live_excerpt keeps last sentence and limits long text" {
+    assert ui_live_excerpt("") == ""
+    assert ui_live_excerpt("Привет, как дела?") == "Привет, как дела?"
+    assert ui_live_excerpt("Старое предложение. Текущая фраза") == "Текущая фраза"
+    assert ui_live_excerpt("Первая строка\nВторая строка") == "Вторая строка"
+    // Одно длинное предложение — режем до лимита символов (не байт), UTF-8 цел.
+    let long: str = ""
+    long.push("слово ")
+    let i: u64 = 0
+    while i < 60u64 {
+        long.push("слово ")
+        i += 1
+    }
+    let cut: str = ui_live_excerpt(long)
+    assert cut.len() > 0
+    assert cut.len() <= UI_LIVE_TEXT_MAX_CHARS * 2u64
+    // Кириллица на границе среза не ломается (from_utf8_slice вернул строку).
+    assert !cut.starts_with(" ")
 }
 
 test "tui renders error instead of transcript" {
-    let state: UiState = UiState { state_byte: 2u8, text: "старый", error: "нет ключа", has_error: true }
+    let state: UiState = UiState { state_byte: 2u8, text: "старый текст", error: "нет ключа", has_error: true }
     let app: tui.TestApp<UiMsg> = tui.TestApp.new<UiMsg>(80u16, 24u16)
     app.draw { mut v => ui_build(mut v, state.clone()) }
     assert app.contains("нет ключа")
@@ -52,6 +78,22 @@ test "ui_stream_next needs a full frame before returning one" {
         .Some(UiFrame.Interim(t)) => assert t == "abc",
         _ => assert false,
     }
+}
+
+test "ui_stream_next parses mic level frames ('L')" {
+    let stream: UiStream = ui_stream_new()
+    let lv: [u8] = [UI_TAG_LEVEL, 200u8]
+    ui_stream_feed(mut stream, lv)
+    let got: Option<UiFrame> = ui_stream_next(mut stream)
+    assert got is .Some
+    match got {
+        .Some(UiFrame.Level(v)) => assert v == 200u8,
+        _ => assert false,
+    }
+    // Неполный кадр 'L' ждёт второй байт.
+    let one: [u8] = [UI_TAG_LEVEL]
+    ui_stream_feed(mut stream, one)
+    assert ui_stream_next(mut stream) is .None
 }
 
 test "ui_stream_next sanitizes control chars inside a frame" {

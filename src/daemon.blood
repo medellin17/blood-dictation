@@ -86,6 +86,9 @@ pub enum DaemonEvent {
     Failed(DaemonError),
     /// Таймаут CONNECTING (10 с).
     ConnectTimeout,
+    /// Отмена пользователем (крестик OSD / `--cancel`): тихо в IDLE, без
+    /// вставки и без error-dwell.
+    Cancel,
     /// Таймаут финализации (45 с).
     FinalizeTimeout,
     /// Достигнут потолок отправленных байт (автостоп, SPEC сценарий 4).
@@ -107,8 +110,9 @@ pub fn daemon_next(state: DaemonState, event: DaemonEvent) -> DaemonState {
         .Connecting => match event {
             // Ready (setupComplete) → RECORDING.
             .Ready => .Recording,
-            // Toggle / ошибка / таймаут → IDLE (закрыть WS/ALSA, error+dwell).
+            // Toggle / отмена / ошибка / таймаут → IDLE (закрыть WS/ALSA).
             .Toggle => .Idle,
+            .Cancel => .Idle,
             .Failed(_) => .Idle,
             .ConnectTimeout => .Idle,
             // PcmChunk — пре-ролл, состояние не меняется.
@@ -118,6 +122,8 @@ pub fn daemon_next(state: DaemonState, event: DaemonEvent) -> DaemonState {
             // Toggle или потолок байт → FINALIZING (activityEnd, finish, close ALSA).
             .Toggle => .Finalizing,
             .LimitReached => .Finalizing,
+            // Отмена — тихо в IDLE, сессия закрывается без вставки.
+            .Cancel => .Idle,
             // Ошибка (микрофон/WS) → IDLE, не вставлять.
             .Failed(_) => .Idle,
             // PcmChunk / KeepaliveTimer / Interim / Document — остаёмся.
@@ -127,8 +133,9 @@ pub fn daemon_next(state: DaemonState, event: DaemonEvent) -> DaemonState {
             // Финал или таймаут → IDLE (эффект: вставка либо empty-ошибка — в handle).
             .Final(_) => .Idle,
             .FinalizeTimeout => .Idle,
-            // Ошибка → IDLE, текст не вставляется.
+            // Ошибка / отмена → IDLE, текст не вставляется.
             .Failed(_) => .Idle,
+            .Cancel => .Idle,
             // Повторный Toggle — остаёмся в FINALIZING (ответ байтом FINALIZING,
             // новой сессии нет; SPEC §4,PLAN строка 76).
             _ => .Finalizing,
@@ -182,6 +189,10 @@ pub fn daemon_error_message(err: DaemonError) -> str {
 /// Байт toggle-клиента в основной сокет (SPEC §7: 1 байт toggle → 1 байт
 /// состояния). Клиент stateless: пишет байт, читает ответ, выходит.
 pub const TOGGLE_BYTE: u8 = 0x01
+
+/// Байт отмены в основной сокет (крестик OSD / `--cancel`): тихая отмена
+/// текущей сессии без вставки; ответ — байт состояния (IDLE).
+pub const CANCEL_BYTE: u8 = 0x02
 
 /// Байт состояния для протокола сокета и снапшота TUI: IDLE=0,
 /// CONNECTING=1, RECORDING=2, FINALIZING=3 (SPEC §4, §7).
@@ -332,9 +343,9 @@ priv fn daemon_connecting_effects(mut d: Daemon, event: DaemonEvent)
             d.state = next
             UiBridge.state(next)
         },
-        .Toggle => {
+        .Toggle | .Cancel => {
             // Явная отмена пользователем — закрыть OSD сразу, без 2-секундного
-            // error-dwell (иначе окно «висит» на повторном CTRL+SPACE).
+            // error-dwell (иначе окно «висит» на повторном CTRL+SPACE/крестике).
             let _cl: bool = daemon_close_mic(mut d)
             d.target_addr = Option.None
             UiBridge.close()
@@ -378,6 +389,13 @@ priv fn daemon_recording_effects(mut d: Daemon, event: DaemonEvent)
             // висеть, пока сервер отдаёт финальный транскрипт (иначе
             // «закрывается очень долго»). Финальная вставка идёт без TUI.
             UiBridge.close()
+        },
+        .Cancel => {
+            // Крестик OSD: отменить запись без вставки, закрыть OSD сразу.
+            let _cl: bool = daemon_close_mic(mut d)
+            d.target_addr = Option.None
+            UiBridge.close()
+            d.state = .Idle
         },
         .LimitReached => {
             // Автостоп (SPEC сценарий 4): те же эффекты, что toggle.
@@ -443,6 +461,12 @@ priv fn daemon_finalizing_effects(mut d: Daemon, event: DaemonEvent)
         .Failed(e) => {
             // Обрыв WS / deliver_error: error + dwell + Close, текст не вставляется.
             UiBridge.error(daemon_error_message(e))
+            d.state = .Idle
+        },
+        .Cancel => {
+            // Отмена на этапе финализации: файл не вставляем, OSD закрываем.
+            d.target_addr = Option.None
+            UiBridge.close()
             d.state = .Idle
         },
         // Повторный toggle — остаётся FINALIZING (ответ байтом FINALIZING).

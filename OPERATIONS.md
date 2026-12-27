@@ -14,7 +14,7 @@ cd /mnt/disk-e/vibecoding/Projects/blood-dictation
 blood check && blood lint && blood test && blood build -o blood_dictation
 ```
 
-Ожидаемо: `check` ок, `lint` exit 0 (7 принятых advice), `test` 52/52 passed,
+Ожидаемо: `check` ок, `lint` exit 0 (7 принятых advice), `test` 58/58 passed,
 `build` создаёт `blood_dictation` (исключён в `.gitignore`). Blood — `v0.0.23`,
 зависимости `http`, `tui`, `audio` из `package.lock`.
 
@@ -36,17 +36,31 @@ systemctl --user restart blood-dictation blood-dictation-tray   # после п�
   и перерегистрируется при его рестарте.
 - Хоткей: `~/.config/hypr/bindings.lua` →
   `o.rebind("CTRL + SPACE", "Blood dictation", ".../blood_dictation --toggle")`.
-- OSD: `~/.config/hypr/hyprland.lua` правило для окна class
-  `blood-dictation-tui`: `no_focus`, `no_initial_focus`, `float`, `1000x200`,
-  позиция `780 1173`.
+- OSD — GTK4/layer-shell оверлей `deploy/blood-overlay.py` (запускается
+  демоном на сессию как `python3 <repo>/deploy/blood-overlay.py <sock>`):
+  слой `overlay`, namespace `blood-dictation-overlay`, якорь снизу по центру,
+  отступ 67 px, `keyboard_mode = none` (фокус не забирает). Правило Hyprland
+  для него не требуется (старое правило `blood-dictation-tui` в
+  `~/.config/hypr/hyprland.lua` относится к legacy `foot --tui`).
+  Вид по мотивам Handy: скруглённая карточка (фон/текст/акцент/рамка берутся
+  из `~/.local/state/omarchy/current/theme/colors.toml`), компактная пилюля
+  184px (216px в работе), раскрытая панель 392px: сверху — только текущая
+  фраза курсивом (кап 64px, мигающая каретка), снизу — строка 40px:
+  точка-акцент (пульс), волна из 9 столбиков по реальному RMS микрофона,
+  таймер и ✕. Зависимости: `python3-gi`, `gtk4`, `gtk4-layer-shell`;
+  рендерер cairo (`GSK_RENDERER=cairo`) — PSS ~47 МБ, процесс живёт только
+  во время сессии. Клик по ✕ (с hover-подсветкой) отменяет диктовку: шлёт
+  `0x02` в основной сокет → `DaemonEvent.Cancel` → тихо IDLE, без вставки и
+  без ошибки, OSD закрывается; то же из CLI — `blood_dictation --cancel`.
 
 ## Штатная работа
 
 - `CTRL+SPACE` — старт; повторный `CTRL+SPACE` — стоп и вставка в исходное окно.
 - Текст всегда остаётся в буфере обмена (`wl-copy --sensitive`); без целевого
   окна — только копируется в буфер.
-- OSD появляется сразу после подключения `foot` (снапшот состояния), текст
-  обновляется по мере ответов сервера; на стоп окно закрывается сразу.
+- OSD появляется после attach оверлея (снапшот состояния), волна реагирует
+  на голос (кадры `'L'`), текст обновляется по мере ответов сервера; на стоп
+  окно закрывается сразу, процесс оверлея выходит.
 
 ## Диагностика
 
@@ -55,7 +69,7 @@ systemctl --user is-active blood-dictation blood-dictation-tray
 systemctl --user status blood-dictation --no-pager
 journalctl --user -u blood-dictation --no-pager -n 80
 journalctl --user -u blood-dictation-tray --no-pager -n 30
-ps -eo pid,stat,comm,args | grep -E 'blood_dictation|foot|wl-copy'
+ps -eo pid,rss,stat,comm,args | grep -E 'blood_dictation|blood-overlay|foot|wl-copy'
 ```
 
 Полезные строки журнала (без ключа и текста):

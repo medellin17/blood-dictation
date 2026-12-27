@@ -20,6 +20,7 @@ pub struct UiState {
     pub text: str = "",
     pub error: str = "",
     pub has_error: bool = false,
+    pub level: u8 = 0,
 }
 
 /// Имя состояния по байту (SPEC §7; те же байты, что у демона).
@@ -52,18 +53,85 @@ priv fn ui_sanitize_bytes(bytes: [u8]) -> str {
     out.into_str_lossy()
 }
 
+/// Лимит видимого текста в OSD: только текущая фраза (последнее предложение
+/// или хвост ≤120 символов), как компактная Live-панель Handy. Полный транскрипт
+/// остаётся в буфере/буфере обмена — в окне он не нужен.
+pub const UI_LIVE_TEXT_MAX_CHARS: u64 = 120;
+
+/// Вырезать из накопленного текста только то, что диктуется сейчас:
+/// последнее предложение (после . ! ? … или перевода строки), а если оно
+/// длиннее лимита — последние `UI_LIVE_TEXT_MAX_CHARS` символов. Чистая
+/// функция, границы UTF-8 не рвутся.
+pub fn ui_live_excerpt(text: str) -> str {
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    if n == 0u64 { return "" }
+    // Начало последнего предложения: после терминатора + пробельного(ых).
+    let sent_start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = bytes[i]
+        let sep_len: u64 = 1
+        let is_sep: bool = b == 0x2Eu8 || b == 0x21u8 || b == 0x3Fu8 || b == 0x0Au8
+        if b == 0xE2u8 && i + 2u64 < n && bytes[i + 1u64] == 0x80u8 && bytes[i + 2u64] == 0xA6u8 {
+            is_sep = true // «…»
+            sep_len = 3
+        }
+        if is_sep {
+            let j: u64 = i + sep_len
+            let k: u64 = j
+            while k < n && (bytes[k] == 0x20u8 || bytes[k] == 0x0Au8 || bytes[k] == 0x09u8) { k += 1 }
+            if k < n && (k > j || b == 0x0Au8) { sent_start = k }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    // Хвост ≤ лимита символов (codepoint'ов), начиная не раньше sent_start.
+    let start: u64 = n
+    let chars: u64 = 0
+    while start > sent_start && chars < UI_LIVE_TEXT_MAX_CHARS {
+        start -= 1
+        // шаг по ведущему байту UTF-8 (продолжения 10xxxxxx пропускаем)
+        while start > sent_start && (bytes[start] & 0xC0u8) == 0x80u8 { start -= 1 }
+        chars += 1
+    }
+    let end: u64 = n
+    while end > start && (bytes[end - 1u64] == 0x20u8 || bytes[end - 1u64] == 0x0Au8 || bytes[end - 1u64] == 0x09u8) {
+        end -= 1
+    }
+    while start < end && (bytes[start] == 0x20u8 || bytes[start] == 0x0Au8 || bytes[start] == 0x09u8) {
+        start += 1
+    }
+    if start >= end { return "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    let p: u64 = start
+    while p < end {
+        out.push_byte(bytes[p])
+        p += 1
+    }
+    out.into_str_lossy()
+}
+
 /// Экран TUI из состояния. Общий для живого рендера (`rt.render`) и
 /// headless-теста (`tui.TestApp`) — рендер без escape (PLAN «Как проверить?»).
+/// Компактно, в духе Live-панели Handy: одна строка статуса + только текущая
+/// фраза (последнее предложение/хвост), без заголовка и без всего текста разом.
 pub fn ui_build(mut v: tui.View<UiMsg>, state: UiState) {
-    v.col(tui.Box { width: .Fill, height: .Fill, padding: .all(1) }) { mut v =>
-        v.text("Blood dictation", .{ bold: true })
-        v.text("${ui_state_name(state.state_byte)}", .{ dim: true })
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: .all(0) }) { mut v =>
+        let recording: bool = state.state_byte == 2u8
+        v.text("● ${ui_state_name(state.state_byte)}", .{ dim: !recording, bold: recording })
         if state.has_error {
             v.text("Ошибка: ${state.error}", .{ wrap: true })
         } else if state.text.len() > 0 {
-            v.text(state.text, .{ wrap: true })
+            let excerpt: str = ui_live_excerpt(state.text)
+            if excerpt.len() > 0 {
+                v.text(excerpt, .{ wrap: true, italic: true })
+            } else {
+                v.text("Говорите…", .{ dim: true, italic: true })
+            }
         } else {
-            v.text("Говорите…", .{ dim: true })
+            v.text("Говорите…", .{ dim: true, italic: true })
         }
     }
 }
@@ -79,6 +147,8 @@ pub enum UiFrame {
     Document(str),
     /// 'E' — ошибка (dwell перед Close).
     Error(str),
+    /// 'L' — RMS-уровень микрофона 0..255.
+    Level(u8),
     /// 'C' — close (payload пуст): выход.
     Close,
 }
@@ -106,6 +176,13 @@ pub fn ui_stream_next(mut s: UiStream) -> Option<UiFrame> {
     if blen < 1u64 { return Option.None }
     let bytes: [u8] = s.buf.view_of()
     let tag: u8 = bytes[0]
+    if tag == UI_TAG_LEVEL {
+        if blen < 2u64 { return Option.None }
+        let lv: u8 = bytes[1]
+        s.buf.copy_within(0, 2, blen - 2)
+        s.buf.truncate(blen - 2)
+        return Option.Some(UiFrame.Level(lv))
+    }
     if tag != UI_TAG_SNAPSHOT && tag != UI_TAG_INTERIM && tag != UI_TAG_DOCUMENT && tag != UI_TAG_ERROR && tag != UI_TAG_CLOSE {
         // Мусор — пропускаем байт (ресинхронизация потока).
         s.buf.copy_within(0, 1, blen - 1)
@@ -232,6 +309,7 @@ pub fn ui_main(sock: str)
                                             .Interim(tx) => { state.text = tx; dirty = true },
                                             .Document(tx) => { state.text = tx; dirty = true },
                                             .Error(tx) => { state.error = tx; state.has_error = true; dirty = true },
+                                            .Level(lv) => { state.level = lv },
                                             .Close => { quit = true },
                                         }
                                     },

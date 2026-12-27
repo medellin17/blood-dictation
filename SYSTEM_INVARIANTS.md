@@ -18,6 +18,7 @@ last_verified: 2026-12-27
 | 6 | Ожидание завершившихся потомков — только реальный reap `waitpid(-1, ..., WNOHANG)`; `wait_no_reap` (WNOWAIT) в цикле запрещён | WNOWAIT не пожинает → бесконечный busy-loop вешает демон | `blood test`; после сессии нет растущих зомби `foot`, сервис отвечает на toggle |
 | 7 | После теста с null sink default source возвращён на `alsa_input.usb-C-Media_Electronics_Inc._USB_Audio_Device-00.mono-fallback` | Ломается звук пользователя | `pactl get-default-source` |
 | 8 | `SPEC.md` и `PLAN.md` не редактируются без явной команды пользователя | Рабочий контракт задачи | `git diff -- SPEC.md PLAN.md` пуст |
+| 9 | OSD-оверлей: слой `overlay`, `keyboard_mode = none` (не забирает фокус), цвета только из темы Omarchy, процесс оверлея завершается после `Close`/EOF | Оверлей не должен ломать ввод/фокус и висеть в памяти после сессии | `ps` после сессии без `blood-overlay.py`; `LayerShell.set_keyboard_mode(..., KeyboardMode.NONE)` в `deploy/blood-overlay.py`; live-скриншоты |
 
 Таргетные файлы: `src/$1`; при изменении инварианта обновить эту таблицу и
 `docs/wire-contract.md` (факт с источником).

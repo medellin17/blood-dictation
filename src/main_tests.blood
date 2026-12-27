@@ -24,3 +24,23 @@ test "app_mode_of: unknown mode stays unknown (daemon path)" {
     let args: Vec<str> = ["--nonsense"]
     assert app_mode_of(args) == "--nonsense"
 }
+
+test "pcm_level_rms: silence is 0, loud signal saturates" {
+    let silent: [u8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert pcm_level_rms(silent) == 0u8
+    // Полная шкала (32767) → 255.
+    let loud: [u8] = [0xFFu8, 0x7Fu8, 0xFFu8, 0x7Fu8, 0xFFu8, 0x7Fu8, 0xFFu8, 0x7Fu8]
+    assert pcm_level_rms(loud) == 255u8
+    // Умеренный сигнал (512 ≈ 1.6% шкалы) — середина шкалы (128).
+    let mid: [u8] = [0x00u8, 0x02u8, 0x00u8, 0x02u8, 0x00u8, 0x02u8, 0x00u8, 0x02u8]
+    let lv: u8 = pcm_level_rms(mid)
+    assert lv == 128u8
+    // Отрицательная полуволна (-512 = 0xFE00) учитывается по модулю.
+    let neg: [u8] = [0x00u8, 0xFEu8, 0x00u8, 0xFEu8, 0x00u8, 0xFEu8, 0x00u8, 0xFEu8]
+    assert pcm_level_rms(neg) == lv
+}
+
+test "overlay_script_path resolves deploy script next to binary" {
+    assert overlay_script_path("/opt/blood/blood_dictation") == "/opt/blood/deploy/blood-overlay.py"
+    assert overlay_script_path("blood_dictation") == "./deploy/blood-overlay.py"
+}

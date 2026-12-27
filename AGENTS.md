@@ -22,28 +22,33 @@ systemctl --user is-active blood-dictation blood-dictation-tray
 journalctl --user -u blood-dictation --no-pager
 ```
 
-`blood lint` выходит 0 при 7 принятых advice; `blood test` — 52/52 passed.
+`blood lint` выходит 0 при 7 принятых advice; `blood test` — 58/58 passed.
 
 ## Состав
 
-- `src/main.blood` — entry (`daemon` / `--toggle` / `--tui`), poll-цикл сессии,
+- `src/main.blood` — entry (`daemon` / `--toggle` / `--cancel` / `--tui`), poll-цикл сессии,
   `daemon_establish()` (блокирующий DNS→TCP→TLS).
 - `src/daemon.blood` — состояния, таблица переходов, typed-ошибки, эффекты.
 - `src/live.blood`, `src/contract.blood` — sans-I/O LiveTranscriber,
   raw `BidiGenerateContent` (SMART, PCM 16 kHz s16le mono, 3200 B/100 мс).
 - `src/mic.blood`, `src/alsa.blood` — ALSA FFI (`snd_pcm_start` обязателен).
 - `src/focus.blood`, `src/deliver.blood` — Hyprland focus + `wl-copy`/`wtype`.
-- `src/uibridge.blood`, `src/ui.blood` — отдельный TUI-процесс в `foot`.
-- `deploy/` — systemd-юниты демона и трея (`blood-tray.py`, python-dbus).
+- `src/uibridge.blood` — сокет OSD (кадры `S/I/D/E/L/C`), `level` (RMS).
+- `deploy/blood-overlay.py` — живой OSD: GTK4 + layer-shell, стиль Handy,
+  цвета из темы Omarchy; `src/ui.blood` — legacy TUI (`--tui`) и парсер кадров.
+- `deploy/` — systemd-юниты демона и трея (`blood-tray.py`, python-dbus),
+  оверлей (`blood-overlay.py`, python3-gi/gtk4/gtk4-layer-shell).
 
 ## Правила проекта
 
 - `GEMINI_API_KEY` только из `~/.config/systemd/user/blood-dictation.env`
   (0600); не логировать, не цитировать, `key=` в логах запрещён.
 - Хоткей CTRL+SPACE (`~/.config/hypr/bindings.lua:96`); SUPER+SPACE —
-  Omarchy menu. TUI — маленький OSD внизу, `no_focus` + `no_initial_focus`
-  (`~/.config/hypr/hyprland.lua:38-44`). Hyprland 0.56 Lua: фокус только
-  через `hl.dispatch(hl.dsp.focus({window='address:...'}))`.
+  Omarchy menu. OSD — layer-shell оверлей `deploy/blood-overlay.py` (без
+  фокуса, правило Hyprland не нужно; `hyprland.lua`-правило для
+  `blood-dictation-tui` относится только к legacy `foot --tui`).
+  Hyprland 0.56 Lua: фокус только через
+  `hl.dispatch(hl.dsp.focus({window='address:...'}))`.
 - Тестовый микрофон-риг (null sink) обязательно восстанавливает
   `pactl set-default-source alsa_input.usb-C-Media_Electronics_Inc._USB_Audio_Device-00.mono-fallback`.
 - `Project-Systems/satella2` — read-only референс; `vibecoding-memory` и

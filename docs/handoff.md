@@ -44,12 +44,13 @@ satella2-memory — не трогать. Вне каталога проекта 
 === Окружение ===
 - PATH="$HOME/.blood/bin:$PATH"; все команды из корня проекта.
 - Проверки: blood check; blood lint (exit 0, 7 принятых advice);
-  blood test (сейчас 52/52 passed); blood build -o blood_dictation.
+  blood test (сейчас 58/58 passed); blood build -o blood_dictation.
 - Сервисы: systemctl --user is-active blood-dictation blood-dictation-tray
   (оба active/enabled). Лог: journalctl --user -u blood-dictation.
 - Хоткей CTRL+SPACE в ~/.config/hypr/bindings.lua:96 → <binary> --toggle;
-  OSD-правило blood-dictation-tui в ~/.config/hypr/hyprland.lua:38-44
-  (no_focus, no_initial_focus, float, 1000x200, move 780 1173).
+  OSD — layer-shell оверлей deploy/blood-overlay.py (GTK4, внизу по центру,
+  keyboard_mode none; правило Hyprland не нужно; правило blood-dictation-tui
+  в ~/.config/hypr/hyprland.lua относится только к legacy foot --tui).
   SUPER+SPACE оставлен Omarchy menu. Hyprland 0.56 — Lua-конфиг;
   фокус: hyprctl eval "hl.dispatch(hl.dsp.focus({window='address:0x...'}))",
   hyprctl keyword не работает.
@@ -59,7 +60,9 @@ satella2-memory — не трогать. Вне каталога проекта 
 === Контекст (сжато; всё проверено живо 2026-12-27) ===
 Карточки 1–4 закрыты; документация Карточки 5 заведена (README, ARCHITECTURE,
 OPERATIONS, INDEX, ADR, knowledge — см. INDEX.md). Работают: резидентный демон,
-хоткей, маленький OSD внизу (ленивый attach/tick, закрытие сразу на stop),
+хоткей, OSD в стиле Handy (GTK4/layer-shell: карточка, точка, волна по RMS,
+таймер, каретка; цвета из темы Omarchy; ленивый attach/tick, закрытие сразу
+на stop),
 иконка в трее с «Выйти из приложения» (retry регистрации у вотчера),
 копирование в буфер (в т.ч. без целевого окна через Sink.copy) и вставка в
 исходное окно, отсечение ответов-отказов и не-речи (live_is_assistant_refusal,

@@ -60,7 +60,11 @@ pub fn main() needs { std.sys.ProcSys } fails { std.sys.IoError } {
             return ()
         }
         if mode == "--toggle" {
-            toggle_client()?
+            toggle_client(TOGGLE_BYTE)?
+            return ()
+        }
+        if mode == "--cancel" {
+            toggle_client(CANCEL_BYTE)?
             return ()
         }
         daemon_main()?
@@ -79,8 +83,9 @@ priv fn app_mode_of(args: Vec<str>) -> str {
     return mode.clone()
 }
 
-/// `--toggle`: stateless-клиент — 1 байт toggle → 1 байт состояния → stdout.
-priv fn toggle_client() needs { std.sys.Host } fails { std.sys.IoError } {
+/// `--toggle` (TOGGLE_BYTE) / `--cancel` (CANCEL_BYTE): stateless-клиент —
+/// 1 байт команды → 1 байт состояния → stdout.
+priv fn toggle_client(cmd: u8) needs { std.sys.Host } fails { std.sys.IoError } {
     let path_opt: Option<str> = daemon_socket_path()
     if path_opt is .None {
         std.sys.Stdio.write_out("blood-dictation: XDG_RUNTIME_DIR не задан\n")?
@@ -88,7 +93,7 @@ priv fn toggle_client() needs { std.sys.Host } fails { std.sys.IoError } {
     }
     let .Some(path) = path_opt else { return () }
     let fd: std.os.Fd = std.sys.Unix.connect(path)?
-    let _w: bool = try { std.sys.Net.send(fd, [TOGGLE_BYTE])?; true } catch {
+    let _w: bool = try { std.sys.Net.send(fd, [cmd])?; true } catch {
         std.sys.IoError { .. } => false
     }
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
@@ -214,8 +219,14 @@ priv fn daemon_serve_toggle(mut d: Daemon, client_raw: i32)
         daemon_close_fd(client_raw)
         return ()
     }
+    let cbytes: [u8] = cbuf.view_of()
+    let is_cancel: bool = cbytes[0] == CANCEL_BYTE
     let t_handle0: u64 = std.sys.Clock.now()
-    daemon_handle(mut d, .Toggle)
+    if is_cancel {
+        daemon_handle(mut d, .Cancel)
+    } else {
+        daemon_handle(mut d, .Toggle)
+    }
     let t_handle1: u64 = std.sys.Clock.now()
     if daemon_state(d) is .Connecting {
         daemon_log("perf stage=toggle_handle dt_ms=${(t_handle1 - t_handle0) / 1_000_000}")
@@ -229,8 +240,9 @@ priv fn daemon_serve_toggle(mut d: Daemon, client_raw: i32)
     daemon_close_fd(client_raw)
     let name: str = daemon_state_name(sb)
     let dropped: u64 = LiveTranscriber.dropped(d.live)
+    let what: str = if is_cancel { "cancel" } else { "toggle" }
     let _log: bool = try {
-        std.sys.Stdio.write_out("toggle state=${name} dropped=${dropped}\n")?
+        std.sys.Stdio.write_out("${what} state=${name} dropped=${dropped}\n")?
         true
     } catch {
         std.sys.IoError { .. } => false
@@ -251,6 +263,30 @@ priv fn daemon_reap_children() needs { std.sys.ProcSys } {
         }
         if pid <= 0 { more = false }
     }
+}
+
+/// RMS-уровень куска PCM (s16le mono) в 0..255 — для реактивной волны OSD.
+/// Целочисленно: sum(x^2)/N → isqrt → масштаб: RMS ~3% полной шкалы ≈ 255
+/// (речь 2–3% → 160–255, шум ~0.5% → ~40 — столбики волны заметно живые).
+pub fn pcm_level_rms(bytes: [u8]) -> u8 {
+    let n: u64 = bytes.len()
+    let samples: u64 = n / 2u64
+    if samples == 0u64 { return 0u8 }
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < samples {
+        let lo: u32 = bytes[i * 2u64].to_u32()
+        let hi: u32 = bytes[i * 2u64 + 1u64].to_u32()
+        let u: u32 = lo | (hi << 8u32)
+        let s: i64 = if u >= 32768u32 { u.to_i64() - 65536i64 } else { u.to_i64() }
+        let x: u64 = if s < 0i64 { (0i64 - s).to_u64() } else { s.to_u64() }
+        sum += x * x
+        i += 1u64
+    }
+    let rms: u64 = (sum / samples).isqrt()
+    let lv: u64 = (rms * 64u64) / 256u64
+    if lv > 255u64 { return 255u8 }
+    lv.to_u8()
 }
 
 /// Закрыть raw fd (best-effort).
@@ -423,6 +459,7 @@ priv fn daemon_session(mut d: Daemon, listen_raw: i32, watch: std.sys.SignalWatc
                 } else {
                     last_pcm = std.sys.Clock.now()
                     mic_chunks += 1
+                    UiBridge.level(pcm_level_rms(mout))
                     let perr: Option<LiveError> = try {
                         LiveTranscriber.push_pcm(mut d.live, mout)?
                         LiveTranscriber.pump(mut d.live)?

@@ -9,10 +9,10 @@ last_verified: 2026-12-27
 ## Обзор
 
 Один резидентный процесс `blood_dictation daemon` владеет всем состоянием
-сессии и внешними ресурсами (ALSA, Unix-сокет, WS-транспорт, TUI-сокет).
+сессии и внешними ресурсами (ALSA, Unix-сокет, WS-транспорт, сокет OSD).
 Режимы входа (`src/main.blood`): `daemon` (по умолчанию), `--toggle` (stateless
-клиент: 1 байт `0x01` в сокет → 1 байт состояния), `--tui <sock>` (отдельный
-процесс в `foot`).
+клиент: 1 байт `0x01` в сокет → 1 байт состояния), `--tui <sock>` (legacy
+терминальный рендер в `foot`; живой OSD — `deploy/blood-overlay.py`).
 
 Поток одной диктовки:
 
@@ -20,10 +20,11 @@ last_verified: 2026-12-27
 CTRL+SPACE → --toggle → Unix-сокет → Daemon.handle(.Toggle)
   ├─ MicSource.open (ALSA, первым — пре-ролл копится сразу)
   ├─ FocusGuard.capture_target (hyprctl activewindow -j)
-  ├─ UiBridge.spawn (foot, БЕЗ ожидания attach; attach ленивый по tick)
+  ├─ UiBridge.spawn (python3 deploy/blood-overlay.py, БЕЗ ожидания attach; attach ленивый по tick)
   └─ LiveTranscriber.start (сборка upgrade-запроса)
 → daemon_session: blocking daemon_establish (DNS→TCP→TLS) → upgrade →
-  poll-цикл: ALSA fd + toggle-сокет + сигналы; WS-probe; TX; таймеры
+  poll-цикл: ALSA fd + toggle-сокет + сигналы; WS-probe; TX; таймеры;
+  после каждого PCM-куска — UiBridge.level(RMS 0..255)
 → Ready (setupComplete) → Recording → activityStart → pre-roll → PCM 3200 B
 → повторный CTRL+SPACE → Finalizing (activityEnd, мик. закрыт, OSD закрыт сразу)
 → Final → Sink.deliver (wl-copy → проверка → focus → wtype Ctrl+V) → Idle
@@ -39,8 +40,9 @@ CTRL+SPACE → --toggle → Unix-сокет → Daemon.handle(.Toggle)
 | `src/mic.blood` + `src/alsa.blood` | `MicSource`, `ChunkQueue`, ALSA FFI (`libasound.so.2`), `snd_pcm_start` обязателен | `PcmDevice.Alsa` / фикстура в тестах |
 | `src/focus.blood` | `capture_target`, `restore` через `hyprctl`, подтверждение ≤300 мс | `FocusGuard.Hyprland` |
 | `src/deliver.blood` | `copy(text)` и `deliver(text, addr)`: `wl-copy` → проверка владения → фокус → `wtype -M ctrl v -m ctrl` | `Sink.Real` |
-| `src/uibridge.blood` | per-daemon Unix-сокет TUI, кадры `S/I/D/E/C` (`A` — attach), снапшот, очередь до attach (32, drop-oldest), `tick`/`state`, dwell ошибки | `UiBridge.Foot` / `None` |
-| `src/ui.blood` | процесс TUI: connect, `A`, парсер потока кадров, санитизация, рендер ≤10 Гц, poll 10 мс | `ui_built` через `pkg/tui` |
+| `src/uibridge.blood` | per-daemon Unix-сокет OSD, кадры `S/I/D/E/L/C` (`A` — attach), снапшот, очередь до attach (32, drop-oldest), `tick`/`state`/`level`, dwell ошибки | `UiBridge.Foot` / `None` |
+| `deploy/blood-overlay.py` | OSD в стиле Handy: GTK4 + gtk4-layer-shell (слой `overlay`, снизу, без фокуса), парсер кадров, скруглённая карточка 184/216/392×40(+текст до 64px), волна по `'L'`, таймер, каретка, цвета из `colors.toml`; cairo-рендерер | самостоятельный процесс на сессию |
+| `src/ui.blood` | legacy TUI-процесс (`--tui`): connect, `A`, парсер кадров (вкл. `'L'`), санитизация, компактный рендер (`ui_live_excerpt`: последняя фраза/хвост ≤120 символов), ≤10 Гц, poll 10 мс | `ui_built` через `pkg/tui` |
 | `deploy/blood-tray.py` | SNI-иконка + меню «Выйти из приложения» (python-dbus/GLib) | отдельный systemd-сервис |
 
 `deploy/blood-dictation.service` и `deploy/blood-dictation-tray.service` —
@@ -53,7 +55,8 @@ CTRL+SPACE → --toggle → Unix-сокет → Daemon.handle(.Toggle)
 | Фаза сессии, целевое окно, дедлайн CONNECTING, буфер текста | `Daemon` (`src/daemon.blood`) | единственный писатель; `--toggle` stateless |
 | Протокол Live-сессии (`phase`, `doc`, очередь, `tx`) | `LiveTranscriber` | управляется из poll-цикла демона |
 | Устройство микрофона | `MicSource` | открывается в `.Toggle`, закрывается на stop/ошибке |
-| TUI-соединение, очередь кадров | `UiFootState` под `Mutex` | `tick`/`state`/`interim`/`document`/`error`/`close` |
+| OSD-соединение, очередь кадров | `UiFootState` под `Mutex` | `tick`/`state`/`interim`/`document`/`level`/`error`/`close` |
+| Вид OSD (режим, текст, уровни, таймер) | процесс `blood-overlay.py` | эфемерный, живёт только на сессию |
 | Буфер обмена | `wl-copy --sensitive` (отделённый потомок) | живёт, пока не перезапишут/не остановят сервис |
 | Сокет демона | `$XDG_RUNTIME_DIR/blood-dictation.sock` (0600) | stale unlink перед bind, unlink на выходе |
 | TUI-сокет | `$XDG_RUNTIME_DIR/blood-dictation-tui-<pid>` (0600) | stale unlink на spawn |
@@ -66,9 +69,14 @@ CTRL+SPACE → --toggle → Unix-сокет → Daemon.handle(.Toggle)
   `std.sys.Poller`; WS-fd недоступен (внутри `http.Socket`), поэтому чтение —
   probe с коротким дедлайном (`WS_PROBE_WAIT_NS = 2 мс`) раз в слайс
   (`POLL_SLICE_MS = 5 мс`). TX пишется после probe.
-- **TUI не на hot-path:** `UiBridge.spawn` только запускает `foot` и отдаёт
-  `Detached`; attach принимается лениво из poll-цикла (`tick`), кадры до attach
-  копятся в ограниченной очереди. На stop/отмене TUI закрывается сразу.
+- **OSD не на hot-path:** `UiBridge.spawn` только запускает процесс оверлея
+  и отдаёт `Detached`; attach принимается лениво из poll-цикла (`tick`), кадры
+  до attach копятся в ограниченной очереди. На stop/отмене OSD закрывается сразу.
+- **OSD по мотивам Handy, но без Tauri/React:** GTK4 layer-shell + cairo,
+  скруглённая карточка, точка-пульс, 9-столбиковая волна по реальному RMS
+  (`pcm_level_rms` → кадр `'L'`), таймер, каретка; цвета — из темы Omarchy.
+- **OSD-сокет/протокол — один на оба рендера:** `deploy/blood-overlay.py`
+  (живой) и legacy `src/ui.blood --tui` читают одни и те же кадры.
 - **Доставка синхронна в конце сессии:** суммарно ~33 мс типично; при пустом
   финале/отказе/не-речи не вставляем; без целевого окна — только `copy` в буфер.
 - **Ошибки типизированы** (`DaemonError`, `LiveError`, `MicError`) и рендерятся
@@ -83,8 +91,12 @@ CTRL+SPACE → --toggle → Unix-сокет → Daemon.handle(.Toggle)
 - `SMART` — режим по умолчанию (SPEC): возможны переписывание текста и
   ассистентские вставки на шум; смягчено фильтрами, радикально — переход на
   `VERBATIM` по решению пользователя.
-- TUI запускается на каждую сессию (холодный `foot`); тёплое окно требует
-  отдельного решения (RAM/CPU vs скорость).
+- OSD-процесс запускается на каждую сессию (python3 + GTK4, PSS ~47 МБ на
+  время сессии, затем выходит); тёплый резидентный оверлей (Quickshell) —
+  возможная оптимизация RAM/старта, но требует интеграции в shell.
+- Кнопка ✕ в OSD отменяет текущую сессию: клик → `CANCEL_BYTE (0x02)` в
+  основной сокет → `DaemonEvent.Cancel` → тихо IDLE без вставки, OSD закрыт
+  (то же делает CLI `blood_dictation --cancel`).
 - `wl-copy` принадлежит cgroup `blood-dictation.service`: остановка/рестарт
   сервиса очищает текущий буфер обмена.
 - Перф-факты и статусы — [docs/perf-baseline.md](docs/perf-baseline.md);

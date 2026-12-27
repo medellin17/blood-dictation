@@ -147,7 +147,7 @@ journalctl --user -u blood-dictation --no-pager | grep -E 'perf |session end'
 
 ## 4a. Статус выполнения (2026-12-27)
 
-Сделано и проверено (`blood check`, `blood lint` exit 0, `blood test` 52/52,
+Сделано и проверено (`blood check`, `blood lint` exit 0, `blood test` 58/58,
 `blood build`): P0-метки `perf stage=...`; P1.1 (async TUI spawn), P1.2 (mic
 первым), P1.4 (5 мс/2 мс), P1.5 (пауза wl-paste), P1.6 (focus: проверка до
 eval), P1.7 (UI poll 10 мс); плюс ранний `tick`/`state` для OSD, мгновенное

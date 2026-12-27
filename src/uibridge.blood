@@ -13,6 +13,7 @@
 ///   'I' len:u32le text          — interim (предпросмотр);
 ///   'D' len:u32le text          — document (текст сессии, SMART замещает);
 ///   'E' len:u32le text          — ошибка (dwell перед Close);
+///   'L' level:u8                — RMS-уровень микрофона 0..255 (для волны OSD);
 ///   'C' len:u32le text          — close (payload пуст).
 /// TUI→демон: 'A' — attach. Выход TUI = hangup — ранний ack для Error.
 ///
@@ -29,6 +30,7 @@ pub const UI_TAG_INTERIM: u8 = 0x49 // 'I'
 pub const UI_TAG_DOCUMENT: u8 = 0x44 // 'D'
 pub const UI_TAG_ERROR: u8 = 0x45 // 'E'
 pub const UI_TAG_CLOSE: u8 = 0x43 // 'C'
+pub const UI_TAG_LEVEL: u8 = 0x4C // 'L'
 pub const UI_TAG_ATTACH: u8 = 0x41 // 'A' (TUI→демон)
 
 /// Ожидание 'A'-байта после accept (TUI шлёт его сразу после connect).
@@ -53,6 +55,9 @@ pub service UiBridge default UiBridge.None {
     fn interim(text: str);
     /// Текст сессии (inputTranscription). До attach — в очередь.
     fn document(text: str);
+    /// Уровень микрофона 0..255 (RMS куска PCM) — для реактивной волны в OSD.
+    /// До attach — в очередь; демон не блокируется.
+    fn level(level: u8);
     /// Ошибка: отправить 'E', держать окно (dwell ≥TUI_ERROR_DWELL_MS или до
     /// выхода TUI), затем Close + unlink. TUI нет — dwell пропускается
     /// (окно никто не видит), только cleanup.
@@ -73,6 +78,7 @@ pub layer UiBridge.None: UiBridge {
     fn state(state: DaemonState) { let _s: DaemonState = state }
     fn interim(text: str) { let _t: str = text }
     fn document(text: str) { let _t: str = text }
+    fn level(level: u8) { let _l: u8 = level }
     fn error(msg: str) { let _m: str = msg }
     fn close() { () }
 }
@@ -184,6 +190,25 @@ layer UiBridge.Foot(move st: std.sync.Mutex<UiFootState>): UiBridge
 
     fn document(text: str) { ui_send(st, UI_TAG_DOCUMENT, text) }
 
+    fn level(level: u8) {
+        let dead: bool = std.sync.Mutex.with<UiFootState, bool>(st, |mut s: UiFootState| -> bool { s.dead })
+        if dead { return () }
+        let attached: bool = try { ui_lazy_attach(st)? } catch {
+            std.sys.IoError { .. } => false
+        }
+        let frame: Vec<u8> = ui_level_frame(level)
+        if attached {
+            let tui_raw: i32 = std.sync.Mutex.with<UiFootState, i32>(st, |mut s: UiFootState| -> i32 { s.tui_fd })
+            let ok: bool = ui_write(tui_raw, frame)
+            if !ok { ui_cleanup(st) }
+            return ()
+        }
+        std.sync.Mutex.with<UiFootState, ()>(st, |mut s: UiFootState| {
+            while s.queue.len() >= UI_PRE_ATTACH_QUEUE { s.queue.drop_front(1) }
+            s.queue.push(frame.clone())
+        })
+    }
+
     fn error(msg: str) {
         let dead: bool = std.sync.Mutex.with<UiFootState, bool>(st, |mut s: UiFootState| -> bool { s.dead })
         if dead { return () }
@@ -255,6 +280,14 @@ priv fn ui_frame(tag: u8, text: str) -> Vec<u8> {
     out
 }
 
+/// Уровень микрофона: 'L' + level:u8 (2 байта).
+priv fn ui_level_frame(level: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(2u64)
+    out.push(UI_TAG_LEVEL)
+    out.push(level)
+    out
+}
+
 /// Снапшот: 'S' + state:u8 + len:u32le + текст.
 priv fn ui_snapshot_frame(state_byte: u8, text: str) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(text.len() + 6u64)
@@ -296,11 +329,12 @@ priv fn ui_spawn_inner(sock: str, snap_state: u8, snap_text: str) -> UiSpawnOutc
         std.sys.IoError { .. } => false
     }
     let _l0: i32 = std.os.into_raw(move lis)
-    let cmd: std.sys.Command = std.sys.command("foot")
-    std.sys.arg(mut cmd, "--app-id=blood-dictation-tui")
-    std.sys.arg(mut cmd, self_path)
-    std.sys.arg(mut cmd, "--tui")
-    // Путь сокета — argv TUI (уникальность по pid демона).
+    // OSD-оверлей: GTK4 layer-shell (deploy/blood-overlay.py) рядом с бинарником;
+    // запускается на каждую сессию, подключается к сокету и шлёт 'A'.
+    let script: str = overlay_script_path(self_path)
+    let cmd: std.sys.Command = std.sys.command("python3")
+    std.sys.arg(mut cmd, script)
+    // Путь сокета — argv оверлея (уникальность по pid демона).
     std.sys.arg(mut cmd, sock)
     let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null,
@@ -328,6 +362,27 @@ priv fn ui_spawn_inner(sock: str, snap_state: u8, snap_text: str) -> UiSpawnOutc
         std.Result.Err { error: std.sys.IoDetachError { child: left, error: _ } } => std.sys.IoChild.abort(move left),
     }
     UiSpawnOutcome.Detached { listen_fd: listen_raw }
+}
+
+/// Путь к `deploy/blood-overlay.py` относительно каталога бинарника
+/// (`<dir>/blood_dictation` → `<dir>/deploy/blood-overlay.py`).
+/// Нет '/' (относительный argv) — "deploy/blood-overlay.py" от cwd.
+pub fn overlay_script_path(self_path: str) -> str {
+    let dir: str = "."
+    let idx: Option<u64> = try { Option.Some(std.text.rfind(self_path, "/")?) } catch {
+        std.NotFound { .. } => Option.None,
+    }
+    match idx {
+        .Some(i) => {
+            let bytes: [u8] = self_path
+            let s: str = std.text.from_utf8_slice(bytes[0..i]) ?? ""
+            if s.len() > 0 { dir = s }
+        },
+        .None => (),
+    }
+    let out: str = dir.clone()
+    out.push("/deploy/blood-overlay.py")
+    out
 }
 
 /// Latch-attach: неблокирующий accept + 'A' + снапшот + выливка очереди.
