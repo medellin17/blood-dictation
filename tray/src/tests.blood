@@ -1,0 +1,61 @@
+/// Автотесты tray-пакета: D-Bus адрес, SASL EXTERNAL и roundtrip сообщения.
+namespace blood_tray
+
+test "dbus_address_path parses unix path" {
+    let p: Option<str> = dbus_address_path("unix:path=/run/user/1000/bus,guid=abc")
+    assert p is .Some
+    match p {
+        .Some(v) => assert v == "/run/user/1000/bus",
+        .None => assert false,
+    }
+    let q: Option<str> = dbus_address_path("unix:path=/tmp/bus")
+    match q {
+        .Some(v) => assert v == "/tmp/bus",
+        .None => assert false,
+    }
+    assert dbus_address_path("tcp:host=localhost,port=1") is .None
+}
+
+test "dbus SASL EXTERNAL encodes uid as hex" {
+    assert dbus_sasl_auth_line("1000") == "\u{0}AUTH EXTERNAL 31303030\r\n"
+}
+
+test "dbus message roundtrip preserves header and body" {
+    let fields: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    dbus_field_path(mut fields, "/org/blood/Dictation")
+    dbus_field_interface(mut fields, "org.kde.StatusNotifierItem")
+    dbus_field_member(mut fields, "Activate")
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    dbus_push_string(mut body, "hello")
+    dbus_push_u32(mut body, 42u32)
+    let out: std.bytes.Bytes = dbus_finish_message(DBUS_METHOD_CALL, 0u8, 7u32, fields, body)
+    let raw: [u8] = out.view_of()
+    let len: Option<u64> = dbus_message_len(raw)
+    assert len is .Some
+    let .Some(total) = len else { assert false; return () }
+    assert total == raw.len()
+    let parsed: Option<DbusMessage> = dbus_parse_message(raw)
+    assert parsed is .Some
+    let .Some(msg) = parsed else { assert false; return () }
+    assert msg.msg_type == DBUS_METHOD_CALL
+    assert msg.serial == 7u32
+    assert msg.path == "/org/blood/Dictation"
+    assert msg.iface == "org.kde.StatusNotifierItem"
+    assert msg.member == "Activate"
+    let s: Option<str> = dbus_body_str(msg.body, 0u64)
+    match s {
+        .Some(v) => assert v == "hello",
+        .None => assert false,
+    }
+}
+
+test "dbus empty array length is zero and aligned" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let (lp, ds) = dbus_array_begin(mut b, 8u64)
+    dbus_array_end(mut b, lp, ds)
+    assert b.len() == 8u64
+    assert b.byte(lp) == 0u8
+    assert b.byte(lp + 1u64) == 0u8
+    assert b.byte(lp + 2u64) == 0u8
+    assert b.byte(lp + 3u64) == 0u8
+}

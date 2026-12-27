@@ -37,8 +37,12 @@ journalctl --user -u blood-dictation --no-pager
 - `src/uibridge.blood` — сокет OSD (кадры `S/I/D/E/L/C`), `level` (RMS).
 - `deploy/blood-overlay.py` — живой OSD: GTK4 + layer-shell, стиль Handy,
   цвета из темы Omarchy; `src/ui.blood` — legacy TUI (`--tui`) и парсер кадров.
-- `deploy/` — systemd-юниты демона и трея (`blood-tray.py`, python-dbus),
-  оверлей (`blood-overlay.py`, python3-gi/gtk4/gtk4-layer-shell).
+- `tray/` — трей на Blood (`tray/src/main.blood`, `tray/src/dbus.blood` — свой
+  минимальный D-Bus wire-кодек; сборка `cd tray && blood build -o ../blood_tray`,
+  тесты 4/4); `deploy/blood-dictation-tray.service` запускает `blood_tray`.
+  `deploy/blood-tray.py` — legacy python-dbus helper (не используется).
+- `deploy/` — systemd-юниты демона и трея, оверлей (`blood-overlay.py`,
+  python3-gi/gtk4/gtk4-layer-shell).
 
 ## Правила проекта
 

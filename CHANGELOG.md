@@ -1,5 +1,21 @@
 # Changelog
 
+## 2026-12-27 — тёплый транспорт + трей на Blood
+
+- Трей переписан на Blood: `tray/` (отдельный пакет, бинарник `blood_tray`)
+  реализует D-Bus wire-кодек (SASL EXTERNAL, Hello, RequestName, AddMatch,
+  method call/return, Properties, Introspectable) поверх `std.sys.Unix` и
+  StatusNotifierItem + dbusmenu; юнит `blood-dictation-tray.service` запускает
+  `blood_tray`. Память: RSS 28.5 → 2.4 МиБ, PSS 15.8 → ~2 МиБ; 1 поток, CPU ~0.
+  `deploy/blood-tray.py` оставлен как legacy (юнитом не используется).
+- Скорость старта: тёплое TCP/TLS-предподключение в IDLE (`src/main.blood`,
+  `Option<http.Socket>`, probe 0.2 мс, refresh после сессии и раз в 30 с,
+  fallback на `daemon_establish`). Живой null-sink: `perf stage=transport
+  warm=true dt_ms=0`, `hotkey→Ready` 313–513 мс (было p50 ~548 мс, из них
+  ~240 мс TLS); `blood check` ok, `blood test` 58/58, `tray` 4/4, сборка ok.
+- Документация: ARCHITECTURE, OPERATIONS, SYSTEM_INVARIANTS (#10), SPEC §4,
+  docs/perf-baseline §7, docs/perf-plan.
+
 ## 2026-12-27 — миграция Blood v0.0.23 → v0.0.25
 
 - Тулчейн `0.0.25` установлен рядом с `0.0.23`; на время миграции глобальный

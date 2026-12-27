@@ -1,5 +1,6 @@
 # Скомпилированный бинарник (blood build -o blood_dictation)
 /blood_dictation
+blood_tray
 
 # Секреты и локальное окружение
 *.env

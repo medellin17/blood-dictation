@@ -1,0 +1,6 @@
+/// Blood dictation tray: SNI + dbusmenu поверх D-Bus session bus на Blood.
+Package {
+    name: "blood_tray"
+    entry: "blood_tray.main"
+    toolchain: "0.0.25"
+}

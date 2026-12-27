@@ -153,7 +153,10 @@ journalctl --user -u blood-dictation --no-pager | grep -E 'perf |session end'
 eval), P1.7 (UI poll 10 мс); плюс ранний `tick`/`state` для OSD, мгновенное
 закрытие OSD на stop/отмене, reap зомби, трей-retry, расширенный фильтр
 ассистентских ответов. Числа — `docs/perf-baseline.md` §5.
-Не сделано: P2 (неблокирующий handshake/тёплый TUI/предподключение), P3.
+Не сделано: P2 (неблокирующий handshake/тёплый TUI), P3. Сделано дополнительно
+(2026-12-27): тёплое предподключение TCP/TLS в IDLE (`warm=true`, `hotkey→Ready`
+313–513 мс, см. `docs/perf-baseline.md` §7) и трей на Blood (`tray/`, RSS
+2.4 МиБ вместо 28.5 МиБ).
 
 ## 5. Открытые вопросы к пользователю (до P2/P3)
 

@@ -172,3 +172,27 @@ null-sink выгружен, `blood-overlay.py`/`foot` завершены. Все
   вставки нет, оверлей закрыт (`ПОДТВЕРЖДЕНО`).
 - Вставка проверена в GTK4-приёмнике: `paste_gtk.txt` и `wl-paste` совпали
   с транскриптом (`ПОДТВЕРЖДЕНО`).
+
+
+## 7. Тёплое предподключение TCP/TLS + трей на Blood (2026-12-27)
+
+Статусы: `ПОДТВЕРЖДЕНО` — живой null-sink прогон на этой машине (тишина,
+доставка пустого финала; default source возвращён, null sink выгружен).
+
+- `src/main.blood`: в IDLE демон держит `Option<http.Socket>` (TCP+TLS), probe
+  `daemon_warm_probe` 0.2 мс; после сессии и раз в 30 с — `daemon_warm_maintain`
+  (живой оставляется, мёртвый закрывается и переустанавливается). На toggle
+  тёплый сокет идёт в `daemon_session` без `daemon_establish`; журнал:
+  `perf stage=transport warm=true|false dt_ms=<n>`.
+
+| Метрика | До (p50, §5/§6) | После (ПОДТВЕРЖДЕНО) |
+|---|---|---|
+| `transport` на hotkey | `establish` 239–252 мс (`est_tls` 226) | 0 мс (`warm=true`) |
+| `hotkey → Ready` (`total_ms`) | 543–548 мс | 410, 513, 313 мс (три прогона: сразу, после сессии, после 35 с IDLE) |
+| `stop → deliver` | 34 мс | 0 мс на пустом финале (фильтр `EmptyTranscript`) |
+| RSS/CPU демона после сессий+warm | 4.1 МиБ RSS / 1.6 МиБ PSS, CPU ~0 | 9.8 МиБ RSS / 4.5 МиБ PSS (TLS-сессия warm), CPU в IDLE ~1 пробa/30 с |
+
+- `tray/`: `blood_tray` на Blood заменил python-dbus helper: RSS 2.4 МиБ
+  (было 28.5 МиБ), PSS ~2 МиБ (было 15.8 МиБ), 1 поток, CPU ~0;
+  зарегистрирован у `org.kde.StatusNotifierWatcher`, `GetAll`/`GetLayout`/
+  `GetGroupProperties`/`GetProperty` проверены `gdbus`; `tray` тесты 4/4.

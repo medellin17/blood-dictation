@@ -22,7 +22,8 @@ CTRL+SPACE → --toggle → Unix-сокет → Daemon.handle(.Toggle)
   ├─ FocusGuard.capture_target (hyprctl activewindow -j)
   ├─ UiBridge.spawn (python3 deploy/blood-overlay.py, БЕЗ ожидания attach; attach ленивый по tick)
   └─ LiveTranscriber.start (сборка upgrade-запроса)
-→ daemon_session: blocking daemon_establish (DNS→TCP→TLS) → upgrade →
+→ daemon: тёплый транспорт (TCP+TLS установлен в IDLE, probe 0.2 мс) →
+  upgrade →
   poll-цикл: ALSA fd + toggle-сокет + сигналы; WS-probe; TX; таймеры;
   после каждого PCM-куска — UiBridge.level(RMS 0..255)
 → Ready (setupComplete) → Recording → activityStart → pre-roll → PCM 3200 B
@@ -43,7 +44,8 @@ CTRL+SPACE → --toggle → Unix-сокет → Daemon.handle(.Toggle)
 | `src/uibridge.blood` | per-daemon Unix-сокет OSD, кадры `S/I/D/E/L/C` (`A` — attach), снапшот, очередь до attach (32, drop-oldest), `tick`/`state`/`level`, dwell ошибки | `UiBridge.Foot` / `None` |
 | `deploy/blood-overlay.py` | OSD в стиле Handy: GTK4 + gtk4-layer-shell (слой `overlay`, снизу, без фокуса), парсер кадров, скруглённая карточка 184/216/392×40(+текст до 64px), волна по `'L'`, таймер, каретка, цвета из `colors.toml`; cairo-рендерер | самостоятельный процесс на сессию |
 | `src/ui.blood` | legacy TUI-процесс (`--tui`): connect, `A`, парсер кадров (вкл. `'L'`), санитизация, компактный рендер (`ui_live_excerpt`: последняя фраза/хвост ≤120 символов), ≤10 Гц, poll 10 мс | `ui_built` через `pkg/tui` |
-| `deploy/blood-tray.py` | SNI-иконка + меню «Выйти из приложения» (python-dbus/GLib) | отдельный systemd-сервис |
+| `tray/` (`src/main.blood`, `src/dbus.blood`) | SNI-иконка + dbusmenu «Выйти из приложения»: минимальный D-Bus wire-кодек (SASL EXTERNAL, Hello, RequestName, AddMatch, method call/return) поверх `std.sys.Unix`; рукопожатие/вызовы без внешних зависимостей | отдельный systemd-сервис `blood-dictation-tray` (бинарник `blood_tray`, ~2.5 МиБ RSS) |
+| `deploy/blood-tray.py` | legacy python-dbus helper (не используется юнитом) | — |
 
 `deploy/blood-dictation.service` и `deploy/blood-dictation-tray.service` —
 раздельные user-юниты; ключ только из `EnvironmentFile`.
@@ -84,10 +86,13 @@ CTRL+SPACE → --toggle → Unix-сокет → Daemon.handle(.Toggle)
 
 ## Известные ограничения и точки пересмотра
 
-- `daemon_establish` блокирует poll-цикл на DNS→TCP→TLS (~200–400 мс по
-  замерам); в это окно toggle/ALSA не обслуживаются. Кандидат — неблокирующий
-  handshake в общем poll-цикле и/или предподключение (P2 в
-  [docs/perf-plan.md](docs/perf-plan.md)).
+- Тёплый транспорт: в IDLE демон держит TCP+TLS-соединение к Gemini; после
+  сессии переустанавливает, раз в 30 с проверяет probe-чтением 0.2 мс и
+  переподключает при обрыве. На toggle `transport warm=true dt_ms=0` —
+  TLS-рукопожатие (~240 мс) убрано с пути `hotkey → Ready` (остаётся
+  `Ready` ~310–410 мс — сеть/сервер). При мёртвом/отсутствующем тёплом
+  сокете — fallback на блокирующий `daemon_establish` (неблокирующий
+  handshake в poll-цикле — остаток P2 в docs/perf-plan.md).
 - `SMART` — режим по умолчанию (SPEC): возможны переписывание текста и
   ассистентские вставки на шум; смягчено фильтрами, радикально — переход на
   `VERBATIM` по решению пользователя.

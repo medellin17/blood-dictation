@@ -1,0 +1,705 @@
+#!/usr/bin/env blood
+/// Blood dictation — иконка в трее (StatusNotifierItem + dbusmenu поверх
+/// D-Bus session bus). Замена python-dbus helper'а: один статический
+/// бинарник без Python/GLib, постоянный процесс — единицы мегабайт RSS.
+/// Запускается отдельным systemd user сервисом blood-dictation-tray.service.
+///
+/// Протокол: SASL EXTERNAL → Hello → RequestName(org.blood.Dictation) →
+/// AddMatch(NameOwnerChanged) → RegisterStatusNotifierItem у
+/// org.kde.StatusNotifierWatcher (fallback org.freedesktop). Объекты:
+/// /org/blood/Dictation (org.kde.StatusNotifierItem + Properties) и
+/// /org/blood/Dictation/Menu (com.canonical.dbusmenu + Properties).
+/// Меню: единственный пункт «Выйти из приложения» → systemctl --user stop
+/// blood-dictation blood-dictation-tray. Ключ и расшифровка сюда не попадают.
+namespace blood_tray
+
+const SNI_BUS: str = "org.blood.Dictation"
+const ITEM_PATH: str = "/org/blood/Dictation"
+const MENU_PATH: str = "/org/blood/Dictation/Menu"
+const ICON_NAME: str = "audio-input-microphone"
+const TITLE: str = "Blood dictation"
+const QUIT_LABEL: str = "Выйти из приложения"
+const DBUS_NAME: str = "org.freedesktop.DBus"
+const DBUS_PATH: str = "/org/freedesktop/DBus"
+const WATCHER_KDE: str = "org.kde.StatusNotifierWatcher"
+const WATCHER_FDO: str = "org.freedesktop.StatusNotifierWatcher"
+const TRAY_RETRY_MS: u64 = 2000
+
+struct TrayConn {
+    fd_raw: i32,
+    serial: u32,
+    unique: str,
+    rx: std.bytes.Bytes,
+    registered: bool,
+    warned: bool,
+    quit: bool,
+    wait_serial: u32,
+    got_reply: bool,
+    reply_type: u8,
+    reply_body: std.bytes.Bytes,
+    reply_error: str,
+}
+
+priv fn tray_next_serial(mut c: TrayConn) -> u32 {
+    c.serial += 1u32
+    if c.serial == 0u32 { c.serial = 1u32 }
+    return c.serial
+}
+
+priv fn tray_send_raw(c: TrayConn, data: [u8]) -> bool needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(c.fd_raw)
+    let ok: bool = try { std.sys.Net.send(fd, data)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _r: i32 = std.os.into_raw(move fd)
+    return ok
+}
+
+priv fn tray_send_message(mut c: TrayConn, out: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    tray_send_raw(c, out.view_of())
+}
+
+/// Отправить method call; возвращает serial (0 — ошибка записи).
+priv fn tray_send_call(
+    mut c: TrayConn,
+    dest: str,
+    path: str,
+    iface: str,
+    member: str,
+    sig: str,
+    body: std.bytes.Bytes,
+) -> u32 needs { std.sys.Net } {
+    let serial: u32 = tray_next_serial(mut c)
+    let fields: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    dbus_field_path(mut fields, path)
+    dbus_field_interface(mut fields, iface)
+    dbus_field_member(mut fields, member)
+    dbus_field_destination(mut fields, dest)
+    if sig.len() > 0u64 { dbus_field_signature(mut fields, sig) }
+    let out: std.bytes.Bytes = dbus_finish_message(DBUS_METHOD_CALL, 0u8, serial, fields, body)
+    if !tray_send_message(mut c, out) { return 0u32 }
+    return serial
+}
+
+priv fn tray_send_reply(
+    mut c: TrayConn,
+    call_serial: u32,
+    dest: str,
+    sig: str,
+    body: std.bytes.Bytes,
+) -> bool needs { std.sys.Net } {
+    let serial: u32 = tray_next_serial(mut c)
+    let fields: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    dbus_field_reply_serial(mut fields, call_serial)
+    if dest.len() > 0u64 { dbus_field_destination(mut fields, dest) }
+    if sig.len() > 0u64 { dbus_field_signature(mut fields, sig) }
+    let out: std.bytes.Bytes = dbus_finish_message(DBUS_METHOD_RETURN, 0u8, serial, fields, body)
+    return tray_send_message(mut c, out)
+}
+
+priv fn tray_send_error(
+    mut c: TrayConn,
+    call_serial: u32,
+    dest: str,
+    error_name: str,
+    text: str,
+) -> bool needs { std.sys.Net } {
+    let serial: u32 = tray_next_serial(mut c)
+    let fields: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    dbus_field_error_name(mut fields, error_name)
+    dbus_field_reply_serial(mut fields, call_serial)
+    if dest.len() > 0u64 { dbus_field_destination(mut fields, dest) }
+    dbus_field_signature(mut fields, "s")
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 8u64)
+    dbus_push_string(mut body, text)
+    let out: std.bytes.Bytes = dbus_finish_message(DBUS_ERROR, 0u8, serial, fields, body)
+    return tray_send_message(mut c, out)
+}
+
+priv fn quit_app() needs { std.sys.Process, std.sys.Stdio } {
+    let cmd: std.sys.Command = std.sys.command("systemctl")
+    std.sys.arg(mut cmd, "--user")
+    std.sys.arg(mut cmd, "stop")
+    std.sys.arg(mut cmd, "blood-dictation")
+    std.sys.arg(mut cmd, "blood-dictation-tray")
+    cmd.timeout_ns = 10_000_000_000u64
+    let _ok: bool = try { std.sys.Process.run(cmd)?; true } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
+// ---- свойства и методы StatusNotifierItem / dbusmenu ----
+
+priv fn push_dict_entry_str(mut b: std.bytes.Bytes, key: str, value: str) {
+    dbus_align(mut b, 8u64)
+    dbus_push_string(mut b, key)
+    dbus_push_variant_str(mut b, value)
+}
+
+priv fn push_dict_entry_i32(mut b: std.bytes.Bytes, key: str, value: u32) {
+    dbus_align(mut b, 8u64)
+    dbus_push_string(mut b, key)
+    dbus_push_variant_i32(mut b, value)
+}
+
+priv fn push_dict_entry_bool(mut b: std.bytes.Bytes, key: str, value: bool) {
+    dbus_align(mut b, 8u64)
+    dbus_push_string(mut b, key)
+    dbus_push_variant_bool(mut b, value)
+}
+
+priv fn push_dict_entry_obj(mut b: std.bytes.Bytes, key: str, value: str) {
+    dbus_align(mut b, 8u64)
+    dbus_push_string(mut b, key)
+    dbus_push_variant_obj(mut b, value)
+}
+
+priv fn push_sni_props(mut b: std.bytes.Bytes) {
+    let (lp, ds) = dbus_array_begin(mut b, 8u64)
+    push_dict_entry_str(mut b, "Category", "Application")
+    push_dict_entry_str(mut b, "Id", "blood-dictation")
+    push_dict_entry_str(mut b, "Title", TITLE)
+    push_dict_entry_str(mut b, "Status", "Active")
+    push_dict_entry_str(mut b, "IconName", ICON_NAME)
+    push_dict_entry_obj(mut b, "Menu", MENU_PATH)
+    push_dict_entry_bool(mut b, "ItemIsMenu", false)
+    dbus_array_end(mut b, lp, ds)
+}
+
+priv fn push_menu_props(mut b: std.bytes.Bytes) {
+    let (lp, ds) = dbus_array_begin(mut b, 8u64)
+    push_dict_entry_i32(mut b, "Version", 1u32)
+    push_dict_entry_str(mut b, "TextDirection", "ltr")
+    push_dict_entry_str(mut b, "Status", "active")
+    // IconThemePath: as (пустой массив строк).
+    dbus_align(mut b, 8u64)
+    dbus_push_string(mut b, "IconThemePath")
+    dbus_push_sig(mut b, "as")
+    let (alp, ads) = dbus_array_begin(mut b, 4u64)
+    dbus_array_end(mut b, alp, ads)
+    dbus_array_end(mut b, lp, ds)
+}
+
+priv fn sni_prop_variant(mut b: std.bytes.Bytes, prop: str) {
+    match prop {
+        "Category" => dbus_push_variant_str(mut b, "Application"),
+        "Id" => dbus_push_variant_str(mut b, "blood-dictation"),
+        "Title" => dbus_push_variant_str(mut b, TITLE),
+        "Status" => dbus_push_variant_str(mut b, "Active"),
+        "IconName" => dbus_push_variant_str(mut b, ICON_NAME),
+        "Menu" => dbus_push_variant_obj(mut b, MENU_PATH),
+        "ItemIsMenu" => dbus_push_variant_bool(mut b, false),
+        _ => dbus_push_variant_str(mut b, ""),
+    }
+}
+
+priv fn menu_prop_variant(mut b: std.bytes.Bytes, prop: str) {
+    match prop {
+        "Version" => dbus_push_variant_i32(mut b, 1u32),
+        "TextDirection" => dbus_push_variant_str(mut b, "ltr"),
+        "Status" => dbus_push_variant_str(mut b, "active"),
+        "IconThemePath" => {
+            dbus_push_sig(mut b, "as")
+            let (alp, ads) = dbus_array_begin(mut b, 4u64)
+            dbus_array_end(mut b, alp, ads)
+        },
+        _ => dbus_push_variant_str(mut b, ""),
+    }
+}
+
+priv fn item_introspect_xml() -> str {
+    let x: str = ""
+    x.push("<node><interface name=\"org.kde.StatusNotifierItem\">")
+    x.push("<method name=\"Activate\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/></method>")
+    x.push("<method name=\"SecondaryActivate\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/></method>")
+    x.push("<method name=\"Scroll\"><arg type=\"i\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/></method>")
+    x.push("<property name=\"Category\" type=\"s\" access=\"read\"/>")
+    x.push("<property name=\"Id\" type=\"s\" access=\"read\"/>")
+    x.push("<property name=\"Title\" type=\"s\" access=\"read\"/>")
+    x.push("<property name=\"Status\" type=\"s\" access=\"read\"/>")
+    x.push("<property name=\"IconName\" type=\"s\" access=\"read\"/>")
+    x.push("<property name=\"Menu\" type=\"o\" access=\"read\"/>")
+    x.push("<property name=\"ItemIsMenu\" type=\"b\" access=\"read\"/>")
+    x.push("</interface><interface name=\"org.freedesktop.DBus.Properties\">")
+    x.push("<method name=\"Get\"><arg type=\"s\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"out\"/></method>")
+    x.push("<method name=\"GetAll\"><arg type=\"s\" direction=\"in\"/><arg type=\"a{sv}\" direction=\"out\"/></method>")
+    x.push("</interface><interface name=\"org.freedesktop.DBus.Introspectable\">")
+    x.push("<method name=\"Introspect\"><arg type=\"s\" direction=\"out\"/></method>")
+    x.push("</interface></node>")
+    return x
+}
+
+priv fn menu_introspect_xml() -> str {
+    let x: str = ""
+    x.push("<node><interface name=\"com.canonical.dbusmenu\">")
+    x.push("<method name=\"GetLayout\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/><arg type=\"as\" direction=\"in\"/><arg type=\"u\" direction=\"out\"/><arg type=\"(ia{sv}av)\" direction=\"out\"/></method>")
+    x.push("<method name=\"GetGroupProperties\"><arg type=\"ai\" direction=\"in\"/><arg type=\"as\" direction=\"in\"/><arg type=\"a(ia{sv})\" direction=\"out\"/></method>")
+    x.push("<method name=\"GetProperty\"><arg type=\"i\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"out\"/></method>")
+    x.push("<method name=\"Event\"><arg type=\"i\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"in\"/><arg type=\"u\" direction=\"in\"/></method>")
+    x.push("<method name=\"AboutToShow\"><arg type=\"i\" direction=\"in\"/><arg type=\"b\" direction=\"out\"/></method>")
+    x.push("<property name=\"Version\" type=\"u\" access=\"read\"/>")
+    x.push("<property name=\"TextDirection\" type=\"s\" access=\"read\"/>")
+    x.push("<property name=\"Status\" type=\"s\" access=\"read\"/>")
+    x.push("<property name=\"IconThemePath\" type=\"as\" access=\"read\"/>")
+    x.push("</interface><interface name=\"org.freedesktop.DBus.Properties\">")
+    x.push("<method name=\"Get\"><arg type=\"s\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"out\"/></method>")
+    x.push("<method name=\"GetAll\"><arg type=\"s\" direction=\"in\"/><arg type=\"a{sv}\" direction=\"out\"/></method>")
+    x.push("</interface><interface name=\"org.freedesktop.DBus.Introspectable\">")
+    x.push("<method name=\"Introspect\"><arg type=\"s\" direction=\"out\"/></method>")
+    x.push("</interface></node>")
+    return x
+}
+
+priv fn handle_properties_get(mut c: TrayConn, msg: DbusMessage) needs { std.sys.Net } {
+    let pair: Option<(str, str)> = dbus_body_two_strings(msg.body)
+    if pair is .None {
+        let _e: bool = tray_send_error(mut c, msg.serial, msg.sender, "org.freedesktop.DBus.Error.InvalidArgs", "expected (ss)")
+        c.quit = c.quit
+        return ()
+    }
+    let .Some((iface, prop)) = pair else { return () }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    if iface == "org.kde.StatusNotifierItem" {
+        sni_prop_variant(mut body, prop)
+    } else if iface == "com.canonical.dbusmenu" {
+        menu_prop_variant(mut body, prop)
+    } else {
+        dbus_push_variant_str(mut body, "")
+    }
+    let _ok: bool = tray_send_reply(mut c, msg.serial, msg.sender, "v", body)
+}
+
+priv fn handle_properties_get_all(mut c: TrayConn, msg: DbusMessage) needs { std.sys.Net } {
+    let iface_opt: Option<str> = dbus_body_str(msg.body, 0u64)
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let iface: str = iface_opt ?? ""
+    if iface == "org.kde.StatusNotifierItem" {
+        push_sni_props(mut body)
+    } else if iface == "com.canonical.dbusmenu" {
+        push_menu_props(mut body)
+    } else {
+        let (lp, ds) = dbus_array_begin(mut body, 8u64)
+        dbus_array_end(mut body, lp, ds)
+    }
+    let _ok: bool = tray_send_reply(mut c, msg.serial, msg.sender, "a{sv}", body)
+}
+
+/// Одно меню-дерево: root id=0, child id=1 «Выйти из приложения».
+priv fn push_menu_layout(mut b: std.bytes.Bytes) {
+    dbus_push_u32(mut b, 1u32)
+    dbus_align(mut b, 8u64)
+    dbus_push_i32(mut b, 0u32)
+    let (rlp, rds) = dbus_array_begin(mut b, 8u64)
+    dbus_array_end(mut b, rlp, rds)
+    let (clp, cds) = dbus_array_begin(mut b, 1u64)
+    dbus_push_sig(mut b, "(ia{sv}av)")
+    dbus_align(mut b, 8u64)
+    dbus_push_i32(mut b, 1u32)
+    let (plp, pds) = dbus_array_begin(mut b, 8u64)
+    push_dict_entry_str(mut b, "label", QUIT_LABEL)
+    dbus_array_end(mut b, plp, pds)
+    let (glp, gds) = dbus_array_begin(mut b, 1u64)
+    dbus_array_end(mut b, glp, gds)
+    dbus_array_end(mut b, clp, cds)
+}
+
+priv fn handle_menu_get_layout(mut c: TrayConn, msg: DbusMessage) needs { std.sys.Net } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    push_menu_layout(mut body)
+    let _ok: bool = tray_send_reply(mut c, msg.serial, msg.sender, "u(ia{sv}av)", body)
+}
+
+priv fn handle_menu_group_props(mut c: TrayConn, msg: DbusMessage) needs { std.sys.Net } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    let (lp, ds) = dbus_array_begin(mut body, 8u64)
+    dbus_align(mut body, 8u64)
+    dbus_push_i32(mut body, 1u32)
+    let (plp, pds) = dbus_array_begin(mut body, 8u64)
+    push_dict_entry_str(mut body, "label", QUIT_LABEL)
+    dbus_array_end(mut body, plp, pds)
+    dbus_array_end(mut body, lp, ds)
+    let _ok: bool = tray_send_reply(mut c, msg.serial, msg.sender, "a(ia{sv})", body)
+}
+
+priv fn handle_menu_get_property(mut c: TrayConn, msg: DbusMessage) needs { std.sys.Net } {
+    let pair: Option<(u32, str)> = dbus_body_i32_str(msg.body, 0u64)
+    let prop: str = ""
+    if pair is .Some {
+        let .Some((_id, name)) = pair else { return () }
+        prop = name.clone()
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    if prop == "label" { dbus_push_variant_str(mut body, QUIT_LABEL) } else { dbus_push_variant_str(mut body, "") }
+    let _ok: bool = tray_send_reply(mut c, msg.serial, msg.sender, "v", body)
+}
+
+priv fn handle_method(mut c: TrayConn, msg: DbusMessage) needs { std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+    let is_item_path: bool = msg.path == ITEM_PATH
+    if msg.iface == "org.freedesktop.DBus.Properties" {
+        if msg.member == "Get" {
+            handle_properties_get(mut c, msg)
+        } else if msg.member == "GetAll" {
+            handle_properties_get_all(mut c, msg)
+        } else {
+            let _ok: bool = tray_send_reply(mut c, msg.serial, msg.sender, "", empty)
+        }
+        return ()
+    }
+    if msg.iface == "org.freedesktop.DBus.Introspectable" && msg.member == "Introspect" {
+        let xml: str = if is_item_path { item_introspect_xml() } else { menu_introspect_xml() }
+        let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(xml.len() + 8u64)
+        dbus_push_string(mut body, xml)
+        let _ok: bool = tray_send_reply(mut c, msg.serial, msg.sender, "s", body)
+        return ()
+    }
+    if msg.iface == "org.kde.StatusNotifierItem" {
+        if msg.member == "Activate" || msg.member == "SecondaryActivate" {
+            let _ok: bool = tray_send_reply(mut c, msg.serial, msg.sender, "", empty)
+            quit_app()
+            c.quit = true
+        } else {
+            let _ok: bool = tray_send_reply(mut c, msg.serial, msg.sender, "", empty)
+        }
+        return ()
+    }
+    if msg.iface == "com.canonical.dbusmenu" {
+        if msg.member == "GetLayout" {
+            handle_menu_get_layout(mut c, msg)
+        } else if msg.member == "GetGroupProperties" {
+            handle_menu_group_props(mut c, msg)
+        } else if msg.member == "GetProperty" {
+            handle_menu_get_property(mut c, msg)
+        } else if msg.member == "AboutToShow" {
+            let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+            dbus_push_bool(mut body, true)
+            let _ok: bool = tray_send_reply(mut c, msg.serial, msg.sender, "b", body)
+        } else if msg.member == "Event" {
+            let ev: Option<(u32, str)> = dbus_body_i32_str(msg.body, 0u64)
+            let _ok: bool = tray_send_reply(mut c, msg.serial, msg.sender, "", empty)
+            if ev is .Some {
+                let .Some((item_id, event_id)) = ev else { return () }
+                if item_id == 1u32 && event_id == "clicked" {
+                    quit_app()
+                    c.quit = true
+                }
+            }
+        } else {
+            let _ok: bool = tray_send_reply(mut c, msg.serial, msg.sender, "", empty)
+        }
+        return ()
+    }
+    // Неизвестный интерфейс: пустой ответ, чтобы клиент не висел.
+    let _ok: bool = tray_send_reply(mut c, msg.serial, msg.sender, "", empty)
+}
+
+priv fn handle_name_owner_changed(mut c: TrayConn, msg: DbusMessage) needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let names: Option<(str, str, str)> = dbus_body_three_strings(msg.body)
+    if names is .None { return () }
+    let .Some((name, _old_owner, new_owner)) = names else { return () }
+    if name == WATCHER_KDE || name == WATCHER_FDO {
+        if new_owner.len() > 0u64 {
+            // Вотчер появился/перезапустился — регистрируемся заново.
+            let _r: bool = try_register(mut c)
+        } else {
+            c.registered = false
+        }
+    }
+}
+
+priv fn tray_handle_message(mut c: TrayConn, msg: DbusMessage) needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    if msg.msg_type == DBUS_METHOD_CALL {
+        let no_reply: bool = (msg.flags & DBUS_FLAG_NO_REPLY) != 0u8
+        if no_reply {
+            // Всё равно исполняем эффект (Event/Activate), но не отвечаем.
+            let _ = no_reply
+        }
+        handle_method(mut c, msg)
+    } else if msg.msg_type == DBUS_SIGNAL {
+        if msg.iface == DBUS_NAME && msg.member == "NameOwnerChanged" {
+            handle_name_owner_changed(mut c, msg)
+        }
+    }
+}
+
+/// Разобрать все полные сообщения из rx-буфера; false — протокольная ошибка.
+priv fn tray_process_rx(mut c: TrayConn) -> bool needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let more: bool = true
+    while more {
+        let raw: [u8] = c.rx.view_of()
+        let len_opt: Option<u64> = dbus_message_len(raw)
+        if len_opt is .None { return true }
+        let .Some(total) = len_opt else { return true }
+        if total == 0u64 { return false }
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+        chunk.push_bytes(raw[0..total])
+        let rest_len: u64 = raw.len() - total
+        if rest_len == 0u64 {
+            c.rx.clear()
+        } else {
+            let rest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rest_len)
+            rest.push_bytes(raw[total..raw.len()])
+            c.rx.clear()
+            c.rx.push_bytes(rest.view_of())
+        }
+        let parsed: Option<DbusMessage> = dbus_parse_message(chunk.view_of())
+        if parsed is .None { return false }
+        let .Some(msg) = parsed else { return false }
+        if msg.msg_type == DBUS_METHOD_RETURN || msg.msg_type == DBUS_ERROR {
+            if msg.reply_serial == c.wait_serial && c.wait_serial != 0u32 {
+                c.got_reply = true
+                c.reply_type = msg.msg_type
+                c.reply_error = msg.error_name.clone()
+                c.reply_body = msg.body
+                if c.wait_serial == 0u32 { more = false }
+            }
+        } else {
+            tray_handle_message(mut c, msg)
+        }
+        if c.quit { return true }
+    }
+    return true
+}
+
+/// Подождать событие на сокете D-Bus (timeout None — до события), прочитать
+/// доступные байты и обработать сообщения. false — сокет закрыт/ошибка.
+priv fn tray_pump(mut c: TrayConn, timeout_ns: Option<u64>) -> bool needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let poller: std.sys.Poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let reg: bool = try {
+        std.sys.Poll.register(mut poller, c.fd_raw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg {
+        let _cl: bool = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+        return false
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.new<std.sys.PollEvent>()
+    let _n: u64 = try { std.sys.Poll.wait(mut poller, mut events, timeout_ns)? } catch {
+        std.sys.IoError { .. } => {
+            let _cl2: bool = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+            return false
+        },
+    }
+    let _cl3: bool = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    let readable: bool = events.len() > 0u64 && events[0].readable
+    if !readable { return true }
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
+    let fd: std.os.Fd = std.os.from_raw(c.fd_raw)
+    let n: u64 = try { std.sys.Net.recv_upto(fd, mut tmp, 65_536u64)? } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    let _r: i32 = std.os.into_raw(move fd)
+    if n == 0u64 { return false }
+    c.rx.push_bytes(tmp.view_of())
+    return tray_process_rx(mut c)
+}
+
+/// Синхронный method call с ожиданием ответа (до 5 с); входящие вызовы во
+/// время ожидания обслуживаются. None — таймаут/обрыв/ошибка D-Bus.
+priv fn tray_call(
+    mut c: TrayConn,
+    dest: str,
+    path: str,
+    iface: str,
+    member: str,
+    sig: str,
+    body: std.bytes.Bytes,
+) -> Option<DbusMessage> needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let serial: u32 = tray_send_call(mut c, dest, path, iface, member, sig, body)
+    if serial == 0u32 { return Option.None }
+    c.wait_serial = serial
+    c.got_reply = false
+    c.reply_type = 0u8
+    c.reply_error = ""
+    c.reply_body = std.bytes.Bytes.new()
+    let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
+    while !c.got_reply {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline { c.wait_serial = 0u32; return Option.None }
+        let rem: u64 = deadline - now
+        let step: u64 = if rem > 200_000_000u64 { 200_000_000u64 } else { rem }
+        if !tray_pump(mut c, Option.Some(step)) { c.wait_serial = 0u32; return Option.None }
+    }
+    c.wait_serial = 0u32
+    let out: DbusMessage = dbus_empty_message(c.reply_type)
+    out.error_name = c.reply_error.clone()
+    out.body = std.bytes.Bytes.with_capacity(c.reply_body.len())
+    out.body.push_bytes(c.reply_body.view_of())
+    if out.msg_type == DBUS_ERROR { return Option.None }
+    return Option.Some(out)
+}
+
+/// Публичное имя владельца SNI на шине.
+priv fn tray_request_name(mut c: TrayConn) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    dbus_push_string(mut body, SNI_BUS)
+    dbus_push_u32(mut body, 0u32)
+    let rep: Option<DbusMessage> = tray_call(mut c, DBUS_NAME, DBUS_PATH, DBUS_NAME, "RequestName", "su", body)
+    if rep is .None { return false }
+    let .Some(m) = rep else { return false }
+    let val: Option<u32> = dbus_body_i32(m.body, 0u64)
+    if val is .None { return false }
+    let .Some(v) = val else { return false }
+    return v == 1u32 || v == 4u32
+}
+
+priv fn tray_add_match(mut c: TrayConn) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } {
+    let rule: str = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'"
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rule.len() + 8u64)
+    dbus_push_string(mut body, rule)
+    let rep: Option<DbusMessage> = tray_call(mut c, DBUS_NAME, DBUS_PATH, DBUS_NAME, "AddMatch", "s", body)
+    return rep is .Some
+}
+
+priv fn tray_register_one(mut c: TrayConn, watcher: str) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } {
+    let address: str = ""
+    address.push(SNI_BUS)
+    address.push(ITEM_PATH)
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(address.len() + 8u64)
+    dbus_push_string(mut body, address)
+    let rep: Option<DbusMessage> = tray_call(mut c, watcher, "/StatusNotifierWatcher", WATCHER_KDE, "RegisterStatusNotifierItem", "s", body)
+    return rep is .Some
+}
+
+priv fn try_register(mut c: TrayConn) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } {
+    let ok: bool = tray_register_one(mut c, WATCHER_KDE)
+    if !ok { ok = tray_register_one(mut c, WATCHER_FDO) }
+    if ok {
+        if !c.registered {
+            let _p: bool = try { std.sys.Stdio.write_out_or_broken_pipe("blood-tray: registered with StatusNotifierWatcher\n")?; true } catch { std.sys.IoError { .. } => false }
+        }
+        c.registered = true
+        return true
+    }
+    c.registered = false
+    if !c.warned {
+        std.sys.Stdio.eprintln("blood-tray: StatusNotifierWatcher не найден — ждём появления (retry)")
+        c.warned = true
+    }
+    return false
+}
+
+/// `unix:path=/run/user/1000/bus,guid=...` → путь сокета.
+pub fn dbus_address_path(addr: str) -> Option<str> {
+    let marker: str = "path="
+    let idx: u64 = try { addr.find(marker)? } catch {
+        std.NotFound { .. } => return Option.None,
+    }
+    let start: u64 = idx + marker.len()
+    let tail: str = addr[start..addr.len()]
+    let found: Option<u64> = try { Option.Some(tail.find(",")?) } catch {
+        std.NotFound { .. } => Option.None,
+    }
+    let end: u64 = found ?? tail.len()
+    if end == 0u64 { return Option.None }
+    return Option.Some(tail[0..end].clone())
+}
+
+priv fn dbus_read_auth_line(c: TrayConn) -> Option<str> needs { std.sys.Net } {
+    let resp: str = ""
+    let guard: u64 = 0u64
+    while guard < 64u64 {
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+        let fd: std.os.Fd = std.os.from_raw(c.fd_raw)
+        let n: u64 = try { std.sys.Net.recv_upto(fd, mut tmp, 256u64)? } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        let _r: i32 = std.os.into_raw(move fd)
+        if n == 0u64 { return Option.None }
+        let piece: str = std.text.from_utf8_slice(tmp.view_of()) ?? ""
+        resp.push(piece)
+        if resp.contains("\r\n") { return Option.Some(resp) }
+        guard += 1u64
+    }
+    return Option.None
+}
+
+priv fn dbus_connect(mut c: TrayConn) -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Process } {
+    let addr_opt: Option<str> = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS")
+    if addr_opt is .None { return false }
+    let .Some(addr) = addr_opt else { return false }
+    let path_opt: Option<str> = dbus_address_path(addr)
+    if path_opt is .None { return false }
+    let .Some(path) = path_opt else { return false }
+    let fd: std.os.Fd = try { std.sys.Unix.connect(path)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    c.fd_raw = std.os.into_raw(move fd)
+    // UID для SASL EXTERNAL: из env или `id -u`.
+    let uid: str = match std.sys.Env.var("UID") {
+        .Some(v) => v.clone(),
+        .None => "1000",
+    }
+    let auth: str = dbus_sasl_auth_line(uid)
+    if !tray_send_raw(c, auth) { return false }
+    let resp_opt: Option<str> = dbus_read_auth_line(c)
+    if resp_opt is .None { return false }
+    let .Some(resp) = resp_opt else { return false }
+    if !resp.starts_with("OK ") { return false }
+    if !tray_send_raw(c, "BEGIN\r\n") { return false }
+    return true
+}
+
+priv fn dbus_init(mut c: TrayConn) -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    if !dbus_connect(mut c) { return false }
+    // Hello → unique name.
+    let hello: Option<DbusMessage> = tray_call(mut c, DBUS_NAME, DBUS_PATH, DBUS_NAME, "Hello", "", std.bytes.Bytes.new())
+    if hello is .None { return false }
+    let .Some(hm) = hello else { return false }
+    let uniq: Option<str> = dbus_body_str(hm.body, 0u64)
+    c.unique = uniq ?? ""
+    if c.unique.len() == 0u64 { return false }
+    if !tray_request_name(mut c) { return false }
+    let _m: bool = tray_add_match(mut c)
+    return true
+}
+
+pub fn main() needs { std.sys.Host, std.sys.Process } fails { std.sys.IoError } {
+    let c: TrayConn = TrayConn {
+        fd_raw: -1,
+        serial: 0u32,
+        unique: "",
+        rx: std.bytes.Bytes.with_capacity(65_536u64),
+        registered: false,
+        warned: false,
+        quit: false,
+        wait_serial: 0u32,
+        got_reply: false,
+        reply_type: 0u8,
+        reply_body: std.bytes.Bytes.new(),
+        reply_error: "",
+    }
+    if !dbus_init(mut c) {
+        std.sys.Stdio.eprintln("blood-tray: не удалось подключиться к session D-Bus")
+        return ()
+    }
+    let retry_at: u64 = 0u64
+    if try_register(mut c) {
+        retry_at = 0u64
+    } else {
+        retry_at = std.sys.Clock.now() + TRAY_RETRY_MS * 1_000_000u64
+    }
+    while !c.quit {
+        let timeout: Option<u64> = if c.registered {
+            Option.None
+        } else {
+            let now: u64 = std.sys.Clock.now()
+            if now >= retry_at {
+                let _ok: bool = try_register(mut c)
+                retry_at = std.sys.Clock.now() + TRAY_RETRY_MS * 1_000_000u64
+                Option.Some(0u64)
+            } else {
+                Option.Some(retry_at - now)
+            }
+        }
+        let alive: bool = tray_pump(mut c, timeout)
+        if !alive { break }
+    }
+    let fd: std.os.Fd = std.os.from_raw(c.fd_raw)
+    std.sys.Net.close_quiet(move fd)
+}

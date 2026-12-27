@@ -1,0 +1,412 @@
+/// Минимальный D-Bus wire-кодек для трея (StatusNotifierItem + dbusmenu):
+/// little-endian сообщения, рукопожатие SASL, вызовы/ответы/сигналы поверх
+/// Unix-сокета. Покрывает только типы, нужные трею: s/o/g/u/i/b/v/a{sv}/av.
+namespace blood_tray
+
+pub const DBUS_METHOD_CALL: u8 = 1u8
+pub const DBUS_METHOD_RETURN: u8 = 2u8
+pub const DBUS_ERROR: u8 = 3u8
+pub const DBUS_SIGNAL: u8 = 4u8
+
+pub const DBUS_FLAG_NO_REPLY: u8 = 1u8
+
+/// Разобранное входящее сообщение. Строковые поля пусты, если их нет в
+/// заголовке; `body` — копия тела (валидна после переиспользования rx-буфера).
+pub struct DbusMessage {
+    pub msg_type: u8,
+    pub flags: u8,
+    pub serial: u32,
+    pub reply_serial: u32,
+    pub path: str,
+    pub iface: str,
+    pub member: str,
+    pub sender: str,
+    pub destination: str,
+    pub error_name: str,
+    pub signature: str,
+    pub body: std.bytes.Bytes,
+}
+
+pub fn dbus_empty_message(msg_type: u8) -> DbusMessage {
+    DbusMessage {
+        msg_type: msg_type,
+        flags: 0u8,
+        serial: 0u32,
+        reply_serial: 0u32,
+        path: "",
+        iface: "",
+        member: "",
+        sender: "",
+        destination: "",
+        error_name: "",
+        signature: "",
+        body: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn dbus_align(mut b: std.bytes.Bytes, n: u64) {
+    while b.len() % n != 0u64 { b.push_byte(0u8) }
+}
+
+pub fn dbus_patch_u32(mut b: std.bytes.Bytes, pos: u64, v: u32) {
+    b.set(pos, (v & 0xffu32).to_u8())
+    b.set(pos + 1u64, ((v >> 8u32) & 0xffu32).to_u8())
+    b.set(pos + 2u64, ((v >> 16u32) & 0xffu32).to_u8())
+    b.set(pos + 3u64, ((v >> 24u32) & 0xffu32).to_u8())
+}
+
+/// Строка/object path: align 4, u32 длина, байты, NUL.
+pub fn dbus_push_string(mut b: std.bytes.Bytes, s: str) {
+    dbus_align(mut b, 4u64)
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+    b.push_byte(0u8)
+}
+
+/// Signature (g): u8 длина, байты, NUL (выравнивание 1).
+pub fn dbus_push_sig(mut b: std.bytes.Bytes, sig: str) {
+    b.push_byte(sig.len().to_u8())
+    b.push_str(sig)
+    b.push_byte(0u8)
+}
+
+pub fn dbus_push_u32(mut b: std.bytes.Bytes, v: u32) {
+    dbus_align(mut b, 4u64)
+    b.push_u32_le(v)
+}
+
+pub fn dbus_push_i32(mut b: std.bytes.Bytes, v: u32) {
+    // Значение уже в двухпозиционной записи (для -1 передаётся 0xffffffff).
+    dbus_push_u32(mut b, v)
+}
+
+pub fn dbus_push_bool(mut b: std.bytes.Bytes, v: bool) {
+    dbus_push_u32(mut b, if v { 1u32 } else { 0u32 })
+}
+
+pub fn dbus_push_variant_str(mut b: std.bytes.Bytes, s: str) {
+    dbus_push_sig(mut b, "s")
+    dbus_push_string(mut b, s)
+}
+
+pub fn dbus_push_variant_obj(mut b: std.bytes.Bytes, s: str) {
+    dbus_push_sig(mut b, "o")
+    dbus_push_string(mut b, s)
+}
+
+pub fn dbus_push_variant_i32(mut b: std.bytes.Bytes, v: u32) {
+    dbus_push_sig(mut b, "i")
+    dbus_push_i32(mut b, v)
+}
+
+pub fn dbus_push_variant_bool(mut b: std.bytes.Bytes, v: bool) {
+    dbus_push_sig(mut b, "b")
+    dbus_push_bool(mut b, v)
+}
+
+/// Начало массива: length-placeholder + выравнивание до элемента.
+/// Возвращает (позиция длины, начало данных).
+pub fn dbus_array_begin(mut b: std.bytes.Bytes, elem_align: u64) -> (u64, u64) {
+    dbus_align(mut b, 4u64)
+    let lp: u64 = b.len()
+    b.push_u32_le(0u32)
+    dbus_align(mut b, elem_align)
+    let ds: u64 = b.len()
+    return (lp, ds)
+}
+
+pub fn dbus_array_end(mut b: std.bytes.Bytes, lp: u64, ds: u64) {
+    let n: u64 = b.len() - ds
+    dbus_patch_u32(mut b, lp, n.to_u32())
+}
+
+// ---- заголовочные поля (a(yv) в заголовке сообщения) ----
+
+priv fn dbus_header_field_begin(mut f: std.bytes.Bytes, code: u8, sig: str) {
+    dbus_align(mut f, 8u64)
+    f.push_byte(code)
+    dbus_push_sig(mut f, sig)
+}
+
+pub fn dbus_field_path(mut f: std.bytes.Bytes, path: str) {
+    dbus_header_field_begin(mut f, 1u8, "o")
+    dbus_push_string(mut f, path)
+}
+
+pub fn dbus_field_interface(mut f: std.bytes.Bytes, iface: str) {
+    dbus_header_field_begin(mut f, 2u8, "s")
+    dbus_push_string(mut f, iface)
+}
+
+pub fn dbus_field_member(mut f: std.bytes.Bytes, member: str) {
+    dbus_header_field_begin(mut f, 3u8, "s")
+    dbus_push_string(mut f, member)
+}
+
+pub fn dbus_field_error_name(mut f: std.bytes.Bytes, name: str) {
+    dbus_header_field_begin(mut f, 4u8, "s")
+    dbus_push_string(mut f, name)
+}
+
+pub fn dbus_field_reply_serial(mut f: std.bytes.Bytes, serial: u32) {
+    dbus_header_field_begin(mut f, 5u8, "u")
+    dbus_push_u32(mut f, serial)
+}
+
+pub fn dbus_field_destination(mut f: std.bytes.Bytes, dest: str) {
+    dbus_header_field_begin(mut f, 6u8, "s")
+    dbus_push_string(mut f, dest)
+}
+
+pub fn dbus_field_sender(mut f: std.bytes.Bytes, sender: str) {
+    dbus_header_field_begin(mut f, 7u8, "s")
+    dbus_push_string(mut f, sender)
+}
+
+pub fn dbus_field_signature(mut f: std.bytes.Bytes, sig: str) {
+    dbus_header_field_begin(mut f, 8u8, "g")
+    dbus_push_sig(mut f, sig)
+}
+
+/// Собрать сообщение из готовых полей заголовка (без начального паддинга,
+/// начинаются с offset 0 = 8-выровненный старт полей в сообщении) и тела.
+pub fn dbus_finish_message(
+    msg_type: u8,
+    flags: u8,
+    serial: u32,
+    fields: std.bytes.Bytes,
+    body: std.bytes.Bytes,
+) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + fields.len() + body.len())
+    out.push_byte(0x6cu8) // 'l' little-endian
+    out.push_byte(msg_type)
+    out.push_byte(flags)
+    out.push_byte(1u8) // protocol version
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(serial)
+    out.push_u32_le(fields.len().to_u32())
+    out.push_bytes(fields.view_of())
+    dbus_align(mut out, 8u64)
+    out.push_bytes(body.view_of())
+    return out
+}
+
+// ---- разбор входящих ----
+
+/// Полная длина первого сообщения в буфере или None, если байт ещё мало.
+/// Some(0) — заведомо некорректный заголовок (не little-endian/слишком большой).
+pub fn dbus_message_len(raw: [u8]) -> Option<u64> {
+    if raw.len() < 16u64 { return Option.None }
+    if raw[0] != 0x6cu8 { return Option.Some(0u64) }
+    let body_len: u64 = u32_le(raw, 4u64).to_u64()
+    let fields_len: u64 = u32_le(raw, 12u64).to_u64()
+    if fields_len > 1_048_576u64 || body_len > 4_194_304u64 { return Option.Some(0u64) }
+    let fields_end: u64 = 16u64 + fields_len
+    let body_start: u64 = (fields_end + 7u64) / 8u64 * 8u64
+    let total: u64 = body_start + body_len
+    if raw.len() < total { return Option.None }
+    return Option.Some(total)
+}
+
+priv fn u32_le(raw: [u8], pos: u64) -> u32 {
+    let b0: u32 = raw[pos].to_u32()
+    let b1: u32 = raw[pos + 1u64].to_u32()
+    let b2: u32 = raw[pos + 2u64].to_u32()
+    let b3: u32 = raw[pos + 3u64].to_u32()
+    return b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+priv struct DbusCursor {
+    pos: u64,
+}
+
+priv fn c_align(raw: [u8], mut c: DbusCursor, n: u64) -> u64 fails { std.Malformed } {
+    let p: u64 = (c.pos + n - 1u64) / n * n
+    if p > raw.len() { fail std.Malformed { at: c.pos } }
+    c.pos = p
+    return p
+}
+
+priv fn c_u8(raw: [u8], mut c: DbusCursor) -> u8 fails { std.Malformed } {
+    if c.pos >= raw.len() { fail std.Malformed { at: c.pos } }
+    let v: u8 = raw[c.pos]
+    c.pos += 1u64
+    return v
+}
+
+priv fn c_u32(raw: [u8], mut c: DbusCursor) -> u32 fails { std.Malformed } {
+    let p: u64 = c_align(raw, mut c, 4u64)?
+    if p + 4u64 > raw.len() { fail std.Malformed { at: p } }
+    let v: u32 = u32_le(raw, p)
+    c.pos = p + 4u64
+    return v
+}
+
+priv fn c_str(raw: [u8], mut c: DbusCursor) -> str fails { std.Malformed } {
+    let p: u64 = c_align(raw, mut c, 4u64)?
+    if p + 4u64 > raw.len() { fail std.Malformed { at: p } }
+    let len: u64 = u32_le(raw, p).to_u64()
+    let start: u64 = p + 4u64
+    if start + len + 1u64 > raw.len() { fail std.Malformed { at: p } }
+    c.pos = start + len + 1u64
+    return std.text.from_utf8_slice(raw[start..start + len])?
+}
+
+priv fn c_sig(raw: [u8], mut c: DbusCursor) -> str fails { std.Malformed } {
+    let p: u64 = c.pos
+    if p >= raw.len() { fail std.Malformed { at: p } }
+    let len: u64 = raw[p].to_u64()
+    let start: u64 = p + 1u64
+    if start + len + 1u64 > raw.len() { fail std.Malformed { at: p } }
+    c.pos = start + len + 1u64
+    return std.text.from_utf8_slice(raw[start..start + len])?
+}
+
+/// Разобрать одно полное сообщение (raw.len() == dbus_message_len).
+pub fn dbus_parse_message(raw: [u8]) -> Option<DbusMessage> {
+    if raw.len() < 16u64 { return Option.None }
+    let m: DbusMessage = dbus_empty_message(raw[1])
+    m.flags = raw[2]
+    m.serial = u32_le(raw, 8u64)
+    let body_len: u64 = u32_le(raw, 4u64).to_u64()
+    let fields_len: u64 = u32_le(raw, 12u64).to_u64()
+    let fields_end: u64 = 16u64 + fields_len
+    let body_start: u64 = (fields_end + 7u64) / 8u64 * 8u64
+    if body_start + body_len > raw.len() { return Option.None }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_len)
+    body.push_bytes(raw[body_start..body_start + body_len])
+    m.body = body
+    // Поля заголовка.
+    let c: DbusCursor = DbusCursor { pos: 16u64 }
+    let ok: bool = try {
+        while c.pos < fields_end {
+            let _p: u64 = c_align(raw, mut c, 8u64)?
+            if c.pos >= fields_end { break }
+            let code: u8 = c_u8(raw, mut c)?
+            let sig: str = c_sig(raw, mut c)?
+            if sig == "o" || sig == "s" {
+                let v: str = c_str(raw, mut c)?
+                if code == 1u8 { m.path = v.clone() }
+                if code == 2u8 { m.iface = v.clone() }
+                if code == 3u8 { m.member = v.clone() }
+                if code == 4u8 { m.error_name = v.clone() }
+                if code == 6u8 { m.destination = v.clone() }
+                if code == 7u8 { m.sender = v.clone() }
+            } else if sig == "u" {
+                let v: u32 = c_u32(raw, mut c)?
+                if code == 5u8 { m.reply_serial = v }
+            } else if sig == "g" {
+                let v: str = c_sig(raw, mut c)?
+                if code == 8u8 { m.signature = v.clone() }
+            } else {
+                break
+            }
+        }
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+    if !ok { return Option.None }
+    return Option.Some(m)
+}
+
+// ---- чтение аргументов тела ----
+
+pub fn dbus_body_str(body: std.bytes.Bytes, at: u64) -> Option<str> {
+    let raw: [u8] = body.view_of()
+    let c: DbusCursor = DbusCursor { pos: at }
+    let out: Option<str> = try { Option.Some(c_str(raw, mut c)?) } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    return out
+}
+
+pub fn dbus_body_i32(body: std.bytes.Bytes, at: u64) -> Option<u32> {
+    let raw: [u8] = body.view_of()
+    let c: DbusCursor = DbusCursor { pos: at }
+    let out: Option<u32> = try { Option.Some(c_u32(raw, mut c)?) } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    return out
+}
+
+/// Прочитать i32 + строку подряд (Event(i s v u): item_id, event_id).
+pub fn dbus_body_i32_str(body: std.bytes.Bytes, at: u64) -> Option<(u32, str)> {
+    let raw: [u8] = body.view_of()
+    let c: DbusCursor = DbusCursor { pos: at }
+    let out: Option<(u32, str)> = try {
+        let id: u32 = c_u32(raw, mut c)?
+        let s: str = c_str(raw, mut c)?
+        Option.Some((id, s))
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    return out
+}
+
+pub fn dbus_body_two_strings(body: std.bytes.Bytes) -> Option<(str, str)> {
+    let raw: [u8] = body.view_of()
+    let c: DbusCursor = DbusCursor { pos: 0u64 }
+    let out: Option<(str, str)> = try {
+        let a: str = c_str(raw, mut c)?
+        let b: str = c_str(raw, mut c)?
+        Option.Some((a, b))
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    return out
+}
+
+pub fn dbus_body_three_strings(body: std.bytes.Bytes) -> Option<(str, str, str)> {
+    let raw: [u8] = body.view_of()
+    let c: DbusCursor = DbusCursor { pos: 0u64 }
+    let out: Option<(str, str, str)> = try {
+        let a: str = c_str(raw, mut c)?
+        let b: str = c_str(raw, mut c)?
+        let d: str = c_str(raw, mut c)?
+        Option.Some((a, b, d))
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    return out
+}
+
+// ---- SASL ----
+
+/// `AUTH EXTERNAL <hex(uid)>`: D-Bus SASL использует hex-кодирование строки uid.
+pub fn dbus_sasl_auth_line(uid: str) -> str {
+    let hex: str = ""
+    let bytes: [u8] = uid
+    for i in 0..bytes.len() {
+        let b: u32 = bytes[i].to_u32()
+        let hi: u32 = b >> 4u32
+        let lo: u32 = b & 0x0fu32
+        hex.push(hex_digit(hi))
+        hex.push(hex_digit(lo))
+    }
+    let line: str = "\u{0}AUTH EXTERNAL "
+    line.push(hex)
+    line.push("\r\n")
+    return line
+}
+
+priv fn hex_digit(v: u32) -> str {
+    match v {
+        0u32 => "0",
+        1u32 => "1",
+        2u32 => "2",
+        3u32 => "3",
+        4u32 => "4",
+        5u32 => "5",
+        6u32 => "6",
+        7u32 => "7",
+        8u32 => "8",
+        9u32 => "9",
+        10u32 => "a",
+        11u32 => "b",
+        12u32 => "c",
+        13u32 => "d",
+        14u32 => "e",
+        _ => "f",
+    }
+}

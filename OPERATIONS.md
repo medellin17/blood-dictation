@@ -12,6 +12,7 @@ last_verified: 2026-12-27
 export PATH="$HOME/.blood/bin:$PATH"
 cd /mnt/disk-e/vibecoding/Projects/blood-dictation
 blood check && blood lint && blood test && blood build -o blood_dictation
+(cd tray && blood check && blood test && blood build -o ../blood_tray)
 ```
 
 Ожидаемо: `check` ок, `lint` exit 0 (7 принятых advice), `test` 58/58 passed,
@@ -33,9 +34,10 @@ systemctl --user restart blood-dictation blood-dictation-tray   # после п�
 - `blood-dictation.service`: `ExecStart=.../blood_dictation daemon`,
   `EnvironmentFile=%h/.config/systemd/user/blood-dictation.env`,
   `After=graphical-session.target`.
-- `blood-dictation-tray.service`: `python3 deploy/blood-tray.py` (python-dbus +
-  GLib). Трей теперь сам ждёт появления `StatusNotifierWatcher` (retry каждые 2 с)
-  и перерегистрируется при его рестарте.
+- `blood-dictation-tray.service`: `blood_tray` (Blood; `tray/`, свой D-Bus
+  кодек, без Python/GLib; ~2.5 МиБ RSS). Трей ждёт появления
+  `StatusNotifierWatcher` (retry каждые 2 с) и перерегистрируется при его
+  рестарте. `deploy/blood-tray.py` — legacy, юнитом не используется.
 - Хоткей: `~/.config/hypr/bindings.lua` →
   `o.rebind("CTRL + SPACE", "Blood dictation", ".../blood_dictation --toggle")`.
 - OSD — GTK4/layer-shell оверлей `deploy/blood-overlay.py` (запускается

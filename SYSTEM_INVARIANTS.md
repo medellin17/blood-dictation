@@ -19,6 +19,7 @@ last_verified: 2026-12-27
 | 7 | После теста с null sink default source возвращён на `alsa_input.usb-C-Media_Electronics_Inc._USB_Audio_Device-00.mono-fallback` | Ломается звук пользователя | `pactl get-default-source` |
 | 8 | `SPEC.md` и `PLAN.md` не редактируются без явной команды пользователя | Рабочий контракт задачи | `git diff -- SPEC.md PLAN.md` пуст |
 | 9 | OSD-оверлей: слой `overlay`, `keyboard_mode = none` (не забирает фокус), цвета только из темы Omarchy, процесс оверлея завершается после `Close`/EOF | Оверлей не должен ломать ввод/фокус и висеть в памяти после сессии | `ps` после сессии без `blood-overlay.py`; `LayerShell.set_keyboard_mode(..., KeyboardMode.NONE)` в `deploy/blood-overlay.py`; live-скриншоты |
+| 10 | Тёплый TCP/TLS-сокет перед использованием на toggle проверяется `daemon_warm_probe` (0.2 мс); мёртвый/с отсутствием — закрывается и заменяется свежим `daemon_establish`, ошибка установления → `Failed(Transport)` и IDLE | Слепое использование протухшего сокета/утечка linear `http.Socket` | `blood check` (linear consumption), `perf stage=transport warm=...`, live null-sink |
 
 Таргетные файлы: `src/$1`; при изменении инварианта обновить эту таблицу и
 `docs/wire-contract.md` (факт с источником).

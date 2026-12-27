@@ -55,6 +55,9 @@
 - Резидентный демон на Blood слушает Unix-сокет `$XDG_RUNTIME_DIR/blood-dictation.sock`
   и находится в одном из состояний `IDLE | CONNECTING | RECORDING | FINALIZING`.
   Единственный владелец состояния — демон; клиент `--toggle` stateless.
+  В IDLE демон может держать тёплый TCP/TLS-транспорт (обходит DNS/TCP/TLS
+  на пути хоткея; на toggle проверяется probe ≤0.2 мс, при смерти/отсутствии
+  используется свежий `daemon_establish`; после сессии/раз в 30 с — refresh).
 - Хоткей Hyprland вызывает `--toggle`, который пишет 1 байт в сокет и получает
   1 байт принятого состояния.
 - При входе в `CONNECTING` (сразу по хоткею) демон через Hyprland IPC снимает
