@@ -79,7 +79,8 @@ systemctl --user is-active blood-dictation blood-dictation-tray
 systemctl --user status blood-dictation --no-pager
 journalctl --user -u blood-dictation --no-pager -n 80
 journalctl --user -u blood-dictation-tray --no-pager -n 30
-ps -eo pid,rss,stat,comm,args | grep -E 'blood_dictation|blood-overlay|foot|wl-copy'
+ps -eo pid,rss,stat,comm,args | grep -E 'blood_dictation|blood_tray|blood-overlay|foot|wl-copy'
+ls -la /run/user/1000/blood-dictation-osd.sock   # сокет резидентного OSD-плагина
 ```
 
 Полезные строки журнала (без ключа и текста):

@@ -695,9 +695,10 @@ Blood requires Clang 16+»). Причина: без компилятора `bloo
 
 ### 9.5 Трей
 
-- Blood не имеет D-Bus в stdlib → отдельный systemd user service
-  `deploy/blood-dictation-tray.service` запускает `deploy/blood-tray.py`
-  (python-dbus + GLib): регистрирует `org.kde.StatusNotifierItem` у
+- Исторически (python-dbus): отдельный systemd user service запускал
+  `deploy/blood-tray.py` (python-dbus + GLib). **Сейчас заменено**: см. §9.9
+  (Blood-трей `tray/`, бинарник `blood_tray`). Описание python-хелпера ниже —
+  историческое. `org.kde.StatusNotifierItem` у
   Quickshell `org.kde.StatusNotifierWatcher` и `com.canonical.dbusmenu` с
   пунктом «Выйти из приложения» → `systemctl --user stop blood-dictation
   blood-dictation-tray`.
@@ -798,6 +799,36 @@ Blood requires Clang 16+»). Причина: без компилятора `bloo
   сетевой выброс `est_tls 2103 мс` / `Ready 4032 мс` (повторный прогон —
   543 мс; на код не списывается). Default source восстановлен, null-sink
   выгружен, `blood-overlay.py`/`foot` после сессий не остались.
+
+### 9.9 Резидентный OSD, Blood-трей и тёплый транспорт (2026-12-27)
+
+- **Трей на Blood** (`tray/src/main.blood`, `tray/src/dbus.blood`,
+  `tray/package.blood`): свой D-Bus wire-кодек поверх `std.sys.Unix` (SASL
+  EXTERNAL, `Hello`, `RequestName`, `AddMatch`, method call/return, Properties,
+  Introspectable), SNI `org.blood.Dictation/org/blood/Dictation` + dbusmenu
+  `/Menu`; юнит `blood-dictation-tray.service` запускает `blood_tray`. Живой
+  замер: RSS 2.4 МиБ / PSS ~0.6 МиБ (было 28.5/15.8), 1 поток, CPU ~0;
+  `GetAll`/`GetLayout`/`GetGroupProperties`/`GetProperty` проверены `gdbus`,
+  `Category=ApplicationStatus`. Источник: `tray/`, `gdbus call`, `smaps_rollup`.
+- **Тёплый TCP/TLS-транспорт** (`src/main.blood`): в IDLE демон держит
+  `Option<http.Socket>`, на toggle — `daemon_warm_probe` 0.2 мс, после сессии
+  и раз в 45 с пересоздаёт (`WARM_REFRESH_NS`), при отсутствии/смерти —
+  fallback `daemon_establish`. Живой null-sink: `perf stage=transport
+  warm=true dt_ms=0`, `hotkey→Ready` 313–513 мс (было p50 548 мс, TLS ~226 мс).
+  Источник: `src/main.blood`, journal, `docs/perf-baseline.md` §7.
+- **Резидентный OSD Omarchy shell** (`deploy/omarchy-plugin/blood-dictation/`,
+  id `medellin17.blood-dictation`, Quickshell): `SocketServer` на
+  `$XDG_RUNTIME_DIR/blood-dictation-osd.sock`, `PanelWindow` по размеру
+  карточки (слой overlay, низ по центру, keyboard none). Демон
+  `UiBridge.spawn` сначала подключается к этому сокету и шлёт кадры
+  hex-строками построчно (тот же бинарный протокол `S/I/D/E/L/C`), fallback —
+  `deploy/blood-overlay.py`. Живой null-sink + `grim`: отдельных процессов
+  оверлея нет; `omarchy-shell` +4.1 МиБ PSS на время показа, после скрытия
+  ~0; старый Python/GTK4-процесс — пик ~48.7 МиБ на сессию. Источник:
+  `src/uibridge.blood`, `deploy/omarchy-plugin/blood-dictation/Service.qml`,
+  `docs/perf-baseline.md` §8.
+- Документация обновлена под эти изменения; `blood test` 58/58, `tray` 4/4,
+  `blood lint` 0 warning в обоих пакетах.
 
 ## 10. Источники
 

@@ -56,9 +56,11 @@ journalctl --user -u blood-dictation --no-pager
 - `GEMINI_API_KEY` только из `~/.config/systemd/user/blood-dictation.env`
   (0600); не логировать, не цитировать, `key=` в логах запрещён.
 - Хоткей CTRL+SPACE (`~/.config/hypr/bindings.lua:96`); SUPER+SPACE —
-  Omarchy menu. OSD — layer-shell оверлей `deploy/blood-overlay.py` (без
-  фокуса, правило Hyprland не нужно; `hyprland.lua`-правило для
-  `blood-dictation-tui` относится только к legacy `foot --tui`).
+  Omarchy menu. OSD — резидентный плагин Omarchy shell
+  (`deploy/omarchy-plugin/blood-dictation`, Quickshell `SocketServer` +
+  `PanelWindow` по размеру карточки, без фокуса, правило Hyprland не нужно);
+  fallback — `deploy/blood-overlay.py` (GTK4 layer-shell). `hyprland.lua`-правило
+  для `blood-dictation-tui` относится только к legacy `foot --tui`.
   Hyprland 0.56 Lua: фокус только через
   `hl.dispatch(hl.dsp.focus({window='address:...'}))`.
 - Тестовый микрофон-риг (null sink) обязательно восстанавливает

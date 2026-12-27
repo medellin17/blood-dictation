@@ -23,14 +23,18 @@
 
 ## Установка (кратко)
 
-1. Собрать: `export PATH="$HOME/.blood/bin:$PATH"; blood build -o blood_dictation`.
+1. Собрать: `export PATH="$HOME/.blood/bin:$PATH"; blood build -o blood_dictation`
+   и трей `(cd tray && blood build -o ../blood_tray)`.
 2. Скопировать `deploy/blood-dictation.service` и `deploy/blood-dictation-tray.service`
    в `~/.config/systemd/user/`, создать
    `~/.config/systemd/user/blood-dictation.env` (0600) с `GEMINI_API_KEY=...`.
 3. `systemctl --user daemon-reload && systemctl --user enable --now blood-dictation blood-dictation-tray`.
 4. В `~/.config/hypr/bindings.lua` — `CTRL+SPACE` на `<path>/blood_dictation --toggle`.
-   OSD рисуется layer-shell-оверлеем (`deploy/blood-overlay.py`, python3-gi +
-   gtk4 + gtk4-layer-shell), правило Hyprland для него не нужно.
+5. OSD: слинковать `deploy/omarchy-plugin/blood-dictation` в
+   `~/.config/omarchy/plugins/medellin17.blood-dictation` и добавить
+   `{"id":"medellin17.blood-dictation"}` в `~/.config/omarchy/shell.json` →
+   `"plugins"` (hot-reload). Без плагина демон сам откатывается на
+   `deploy/blood-overlay.py` (GTK4 + layer-shell), правило Hyprland не нужно.
 
 Подробности, диагностика и тестовый микрофон-риг — [OPERATIONS.md](OPERATIONS.md).
 

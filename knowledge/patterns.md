@@ -33,7 +33,8 @@ Man обещает авто-release модификаторов при выход
 ## 2026-12-27 — StatusNotifierItem и поздний watcher
 Quickshell-вотчер может подняться позже user-сервиса трея. Нужен retry +
 `NameOwnerChanged` на `org.kde.StatusNotifierWatcher` /
-`org.freedesktop.StatusNotifierWatcher`. Источник: `deploy/blood-tray.py`.
+`org.freedesktop.StatusNotifierWatcher`. Источник: `deploy/blood-tray.py`
+(исторический python-хелпер; актуальный Blood-трей — `tray/src/main.blood`).
 
 ## 2026-12-27 — Реальный микрофон для тестов не использовать
 В тишине с шумом сервер может вернуть ассистентскую фразу; для живых замеров —

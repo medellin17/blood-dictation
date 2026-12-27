@@ -24,4 +24,5 @@ last_verified: 2026-12-27
 | [knowledge/bugs.md](knowledge/bugs.md) | Симптом → корень → фикс (реальные баги) | Диагностика похожих симптомов |
 | [knowledge/patterns.md](knowledge/patterns.md) | Грабли и обходы (Blood, Hyprland, Wayland) | Правки в этих зонах |
 | [SPEC.md](SPEC.md), [PLAN.md](PLAN.md) | Рабочие артефакты задачи (не редактировать без команды) | Требования и карточки |
-| [deploy/](deploy/) | systemd-юниты, трей-helper, hyprland-бинды | Деплой |
+| [tray/](tray/) | Трей на Blood (SNI + dbusmenu, свой D-Bus wire-кодек) | Трей, сборка `blood_tray` |
+| [deploy/](deploy/) | systemd-юниты, OSD-плагин Omarchy shell (`deploy/omarchy-plugin/blood-dictation/`), fallback `blood-overlay.py`, hyprland-бинды | Деплой |

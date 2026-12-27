@@ -42,7 +42,7 @@ append-only; новые записи сверху. Дата, источник (`
 - Симптом: `blood-tray: StatusNotifierWatcher не найден — иконка не появится`.
 - Корень: трей стартовал раньше Quickshell-вотчера и сдавался.
 - Фикс: retry каждые 2 с + перерегистрация по `NameOwnerChanged`.
-- Источник: `deploy/blood-tray.py`, journal 11:22:09.
+- Источник: `deploy/blood-tray.py` (исторический python-хелпер; актуальный Blood-трей — `tray/src/main.blood`), journal 11:22:09.
 
 ## 2026-12-27 — `mic_chunks=0`, WS 1007
 - Корень: pipewire-alsa capture остаётся PREPARED до первого чтения; poll-фд
