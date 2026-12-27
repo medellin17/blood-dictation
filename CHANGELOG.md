@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026-12-27 — резидентный OSD в Omarchy shell вместо Python/GTK4
+
+- Добавлен плагин `deploy/omarchy-plugin/blood-dictation/` (Quickshell,
+  `medellin17.blood-dictation`): `SocketServer` на
+  `$XDG_RUNTIME_DIR/blood-dictation-osd.sock` + маленький `PanelWindow` по
+  размеру карточки (184/216/392px, низ по центру, overlay, keyboard none):
+  точка/спиннер, волна по RMS, таймер, ✕-отмена, текущая фраза/ошибка.
+- `UiBridge.spawn` сначала подключается к резидентному сокету и шлёт кадры
+  hex-строками (протокол общий с legacy TUI), fallback — прежний
+  `deploy/blood-overlay.py`. Тесты UiBridge изолированы
+  (`ui_foot_state_new_local`), `blood test` 58/58.
+- Живой null-sink: отдельных процессов оверлея нет, `omarchy-shell` +4.1 МБ PSS
+  на время показа и ~0 после скрытия (вместо процесса ~47 МБ на сессию);
+  плагин слинкован в `~/.config/omarchy/plugins/medellin17.blood-dictation` и
+  включён в `shell.json`. Трей: SNI Category исправлен на `ApplicationStatus`.
+- Проверки: корень `check` ok / `lint` 0 warning / `test` 58/58 / build;
+  `tray` `check` ok / `lint` 0 warning / `test` 4/4 / build.
+
 ## 2026-12-27 — тёплый транспорт + трей на Blood
 
 - Трей переписан на Blood: `tray/` (отдельный пакет, бинарник `blood_tray`)

@@ -196,3 +196,23 @@ null-sink выгружен, `blood-overlay.py`/`foot` завершены. Все
   (было 28.5 МиБ), PSS ~2 МиБ (было 15.8 МиБ), 1 поток, CPU ~0;
   зарегистрирован у `org.kde.StatusNotifierWatcher`, `GetAll`/`GetLayout`/
   `GetGroupProperties`/`GetProperty` проверены `gdbus`; `tray` тесты 4/4.
+
+
+## 8. Резидентный OSD в Omarchy shell (2026-12-27)
+
+Статусы: `ПОДТВЕРЖДЕНО` — живые null-sink прогоны (тишина, пустой финал) и
+`grim`-скриншоты; default source возвращён, null sink выгружен.
+
+- `deploy/omarchy-plugin/blood-dictation/` (`medellin17.blood-dictation`):
+  Quickshell `SocketServer` на `$XDG_RUNTIME_DIR/blood-dictation-osd.sock`,
+  `PanelWindow` размером с карточку (anchors bottom/left, margins, слой
+  overlay, keyboard none). Демон `UiBridge.spawn` сначала подключается к
+  этому сокету (hex-кадры построчно), fallback — Python/GTK4.
+- Живой прогон: `pgrep blood-overlay` во время сессии — пусто; на сессию не
+  запускается ни одного процесса; OSD рисуется в `omarchy-shell` (скриншот
+  `grim`), сокет создан, закрытие по `C`.
+- Память `omarchy-shell` (smaps_rollup, до/во время/после):
+  PSS 360.9 → 365.0 МБ (+4.1 МБ на время показа) → 357.7 МБ после скрытия;
+  полный `OverlayWindow` давал +16.4 МБ (полноэкранный буфер ~14.7 МБ), поэтому
+  поверхность уменьшена до размера карточки. Для сравнения: старый
+  Python/GTK4-оверлей — отдельный процесс с пиком cgroup ~48.7 МБ на сессию.

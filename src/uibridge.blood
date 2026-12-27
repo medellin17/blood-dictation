@@ -95,18 +95,77 @@ priv struct UiFootState {
     priv sock: str = "",
     priv snap_state: u8 = 0,
     priv snap_text: str = "",
+    priv resident: bool = false,
+    priv resident_enabled: bool = true,
     priv queue: Vec<Vec<u8>>,
 }
 
 /// Конструктор состояния для `provide { UiBridge.Foot(move st) }` в main.
 pub fn ui_foot_state_new() -> std.sync.Mutex<UiFootState> {
-    std.sync.Mutex.new<UiFootState>(UiFootState { queue: Vec.new<Vec<u8>>() })
+    std.sync.Mutex.new<UiFootState>(UiFootState { queue: Vec.new<Vec<u8>>(), resident_enabled: true })
+}
+
+/// Конструктор для тестов: только per-session TUI-сокет, без подключения к
+/// резидентному OSD (иначе тесты зависели бы от запущенного Omarchy shell).
+pub fn ui_foot_state_new_local() -> std.sync.Mutex<UiFootState> {
+    std.sync.Mutex.new<UiFootState>(UiFootState { queue: Vec.new<Vec<u8>>(), resident_enabled: false })
 }
 
 layer UiBridge.Foot(move st: std.sync.Mutex<UiFootState>): UiBridge
     needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Clock } {
 
     fn spawn(state: DaemonState, text: str) -> bool {
+        let state_byte: u8 = daemon_state_byte(state)
+        // 1. Резидентный OSD в Omarchy shell (Quickshell SocketServer на
+        //    фиксированном пути): без per-session процесса и Python/GTK.
+        let rpath: str = ""
+        let rp_opt: Option<str> = osd_resident_socket_path()
+        if rp_opt is .Some {
+            let .Some(rp) = rp_opt else { return false }
+            rpath = rp.clone()
+        }
+        let resident_enabled: bool = std.sync.Mutex.with<UiFootState, bool>(st, |mut s: UiFootState| -> bool { s.resident_enabled })
+        if resident_enabled && rpath.len() > 0u64 {
+            let rfd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Unix.connect(rpath)?) } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            let attached_resident: bool = match move rfd_opt {
+                .Some(rfd) => {
+                    let raw: i32 = std.os.into_raw(move rfd)
+                    std.sync.Mutex.with<UiFootState, ()>(st, |mut s: UiFootState| {
+                        s.listen_fd = -1
+                        s.tui_fd = raw
+                        s.attached = true
+                        s.spawned = true
+                        s.dead = false
+                        s.resident = true
+                        s.sock = ""
+                        s.snap_state = state_byte
+                        s.snap_text = text.clone()
+                        s.queue = Vec.new<Vec<u8>>()
+                    })
+                    let ok: bool = ui_write_hex(raw, ui_snapshot_frame(state_byte, text))
+                    if !ok {
+                        let fd: std.os.Fd = std.os.from_raw(raw)
+                        let _c: bool = try { std.sys.Net.close(move fd)?; true } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                        std.sync.Mutex.with<UiFootState, ()>(st, |mut s: UiFootState| {
+                            s.dead = true
+                            s.attached = false
+                            s.spawned = false
+                            s.tui_fd = -1
+                            s.resident = false
+                        })
+                        return false
+                    }
+                    true
+                },
+                .None => false,
+            }
+            if attached_resident { return true }
+        }
+        // 2. Fallback: per-session Python/GTK4 оверлей (как раньше).
         let path: Option<str> = tui_socket_path()
         if path is .None { return false }
         let .Some(sock) = path else { return false }
@@ -114,7 +173,6 @@ layer UiBridge.Foot(move st: std.sync.Mutex<UiFootState>): UiBridge
         let _gone: bool = try { std.sys.Fs.remove(sock)?; true } catch {
             std.sys.IoError { .. } => false
         }
-        let state_byte: u8 = daemon_state_byte(state)
         let outcome: UiSpawnOutcome = try { ui_spawn_inner(sock, state_byte, text)? } catch {
             std.sys.IoError { .. } => UiSpawnOutcome.Refused
         }
@@ -129,6 +187,7 @@ layer UiBridge.Foot(move st: std.sync.Mutex<UiFootState>): UiBridge
                     s.sock = sock.clone()
                     s.snap_state = state_byte
                     s.snap_text = text.clone()
+                    s.resident = false
                     s.queue = Vec.new<Vec<u8>>()
                 })
                 true
@@ -143,6 +202,7 @@ layer UiBridge.Foot(move st: std.sync.Mutex<UiFootState>): UiBridge
                     s.sock = sock.clone()
                     s.snap_state = state_byte
                     s.snap_text = text.clone()
+                    s.resident = false
                     s.queue = Vec.new<Vec<u8>>()
                 })
                 true
@@ -154,6 +214,7 @@ layer UiBridge.Foot(move st: std.sync.Mutex<UiFootState>): UiBridge
                     s.spawned = false
                     s.listen_fd = -1
                     s.tui_fd = -1
+                    s.resident = false
                 })
                 false
             },
@@ -182,7 +243,7 @@ layer UiBridge.Foot(move st: std.sync.Mutex<UiFootState>): UiBridge
         let tui_raw: i32 = std.sync.Mutex.with<UiFootState, i32>(st, |mut s: UiFootState| -> i32 { s.tui_fd })
         let text: str = std.sync.Mutex.with<UiFootState, str>(st, |mut s: UiFootState| -> str { s.snap_text.clone() })
         let frame: Vec<u8> = ui_snapshot_frame(sb, text)
-        let ok: bool = ui_write(tui_raw, frame)
+        let ok: bool = ui_write_state(st, tui_raw, frame)
         if !ok { ui_cleanup(st) }
     }
 
@@ -199,7 +260,7 @@ layer UiBridge.Foot(move st: std.sync.Mutex<UiFootState>): UiBridge
         let frame: Vec<u8> = ui_level_frame(level)
         if attached {
             let tui_raw: i32 = std.sync.Mutex.with<UiFootState, i32>(st, |mut s: UiFootState| -> i32 { s.tui_fd })
-            let ok: bool = ui_write(tui_raw, frame)
+            let ok: bool = ui_write_state(st, tui_raw, frame)
             if !ok { ui_cleanup(st) }
             return ()
         }
@@ -222,7 +283,7 @@ layer UiBridge.Foot(move st: std.sync.Mutex<UiFootState>): UiBridge
         }
         let tui_raw: i32 = std.sync.Mutex.with<UiFootState, i32>(st, |mut s: UiFootState| -> i32 { s.tui_fd })
         let frame: Vec<u8> = ui_frame(UI_TAG_ERROR, msg)
-        let ok: bool = ui_write(tui_raw, frame)
+        let ok: bool = ui_write_state(st, tui_raw, frame)
         if ok {
             // Dwell ≥TUI_ERROR_DWELL_MS или до выхода TUI (hangup → readable).
             let _early: bool = try { ui_wait_peer(tui_raw, TUI_ERROR_DWELL_MS)? } catch {
@@ -239,7 +300,7 @@ layer UiBridge.Foot(move st: std.sync.Mutex<UiFootState>): UiBridge
         if attached {
             let tui_raw: i32 = std.sync.Mutex.with<UiFootState, i32>(st, |mut s: UiFootState| -> i32 { s.tui_fd })
             let frame: Vec<u8> = ui_frame(UI_TAG_CLOSE, "")
-            let _ok: bool = ui_write(tui_raw, frame)
+            let _ok: bool = ui_write_state(st, tui_raw, frame)
         }
         ui_cleanup(st)
     }
@@ -264,6 +325,50 @@ pub fn tui_socket_path() -> Option<str> needs { std.sys.Env, std.sys.Process } {
     let path: str = dir.clone()
     path.push("/blood-dictation-tui-${pid}")
     Option.Some(path)
+}
+
+/// Фиксированный сокет резидентного OSD в Omarchy shell:
+/// `$XDG_RUNTIME_DIR/blood-dictation-osd.sock` (слушает плагин Quickshell).
+pub fn osd_resident_socket_path() -> Option<str> needs { std.sys.Env } {
+    let xdg: Option<str> = std.sys.Env.var("XDG_RUNTIME_DIR")
+    if xdg is .None { return Option.None }
+    let .Some(dir) = xdg else { return Option.None }
+    let path: str = dir.clone()
+    path.push("/blood-dictation-osd.sock")
+    Option.Some(path)
+}
+
+/// Кадр → hex-строка + '\n' для резидентного OSD (Quickshell Socket читает
+/// текст построчно; бинарные байты внутрь не кладём).
+priv fn ui_frame_hex(frame: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(frame.len() * 2u64 + 1u64)
+    let i: u64 = 0u64
+    while i < frame.len() {
+        let b: u32 = frame[i].to_u32()
+        out.push(ui_hex_digit((b >> 4u32) & 15u32))
+        out.push(ui_hex_digit(b & 15u32))
+        i += 1u64
+    }
+    out.push(10u8)
+    out
+}
+
+priv fn ui_hex_digit(v: u32) -> u8 {
+    if v < 10u32 { return (48u32 + v).to_u8() }
+    (87u32 + v).to_u8()
+}
+
+priv fn ui_write_hex(raw: i32, frame: [u8]) -> bool needs { std.sys.Net } {
+    let hex: Vec<u8> = ui_frame_hex(frame)
+    ui_write(raw, hex)
+}
+
+/// Запись кадра с учётом транспорта: бинарно (legacy TUI/GTK) или hex-строкой
+/// (резидентный Quickshell OSD).
+priv fn ui_write_state(st: view std.sync.Mutex<UiFootState>, raw: i32, frame: [u8]) -> bool needs { std.sys.Net } {
+    let resident: bool = std.sync.Mutex.with<UiFootState, bool>(st, |mut s: UiFootState| -> bool { s.resident })
+    if resident { return ui_write_hex(raw, frame) }
+    ui_write(raw, frame)
 }
 
 /// Кадр: тег + len:u32le + текст.
@@ -475,7 +580,7 @@ priv fn ui_send(st: view std.sync.Mutex<UiFootState>, tag: u8, text: str)
             s.snap_text = text.clone()
         })
         let tui_raw: i32 = std.sync.Mutex.with<UiFootState, i32>(st, |mut s: UiFootState| -> i32 { s.tui_fd })
-        let ok: bool = ui_write(tui_raw, frame)
+        let ok: bool = ui_write_state(st, tui_raw, frame)
         if !ok { ui_cleanup(st) }
         return ()
     }
@@ -562,6 +667,7 @@ priv fn ui_cleanup(st: view std.sync.Mutex<UiFootState>) needs { std.sys.Net, st
         s.dead = true
         s.tui_fd = -1
         s.listen_fd = -1
+        s.resident = false
         s.queue = Vec.new<Vec<u8>>()
     })
 }

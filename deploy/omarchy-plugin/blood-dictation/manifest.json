@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "medellin17.blood-dictation",
+  "name": "Blood dictation OSD",
+  "version": "1.0.0",
+  "author": "medellin17",
+  "description": "Resident OSD for Blood voice dictation: connects to the daemon over a Unix socket and renders the compact Handy-style card inside the Omarchy shell (no per-session Python/GTK process).",
+  "kinds": [
+    "service"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "Service.qml"
+  }
+}

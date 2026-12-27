@@ -157,7 +157,7 @@ priv fn push_dict_entry_obj(mut b: std.bytes.Bytes, key: str, value: str) {
 
 priv fn push_sni_props(mut b: std.bytes.Bytes) {
     let (lp, ds) = dbus_array_begin(mut b, 8u64)
-    push_dict_entry_str(mut b, "Category", "Application")
+    push_dict_entry_str(mut b, "Category", "ApplicationStatus")
     push_dict_entry_str(mut b, "Id", "blood-dictation")
     push_dict_entry_str(mut b, "Title", TITLE)
     push_dict_entry_str(mut b, "Status", "Active")
@@ -183,7 +183,7 @@ priv fn push_menu_props(mut b: std.bytes.Bytes) {
 
 priv fn sni_prop_variant(mut b: std.bytes.Bytes, prop: str) {
     match prop {
-        "Category" => dbus_push_variant_str(mut b, "Application"),
+        "Category" => dbus_push_variant_str(mut b, "ApplicationStatus"),
         "Id" => dbus_push_variant_str(mut b, "blood-dictation"),
         "Title" => dbus_push_variant_str(mut b, TITLE),
         "Status" => dbus_push_variant_str(mut b, "Active"),

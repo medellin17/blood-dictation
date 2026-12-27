@@ -40,20 +40,26 @@ systemctl --user restart blood-dictation blood-dictation-tray   # после п�
   рестарте. `deploy/blood-tray.py` — legacy, юнитом не используется.
 - Хоткей: `~/.config/hypr/bindings.lua` →
   `o.rebind("CTRL + SPACE", "Blood dictation", ".../blood_dictation --toggle")`.
-- OSD — GTK4/layer-shell оверлей `deploy/blood-overlay.py` (запускается
-  демоном на сессию как `python3 <repo>/deploy/blood-overlay.py <sock>`):
-  слой `overlay`, namespace `blood-dictation-overlay`, якорь снизу по центру,
-  отступ 67 px, `keyboard_mode = none` (фокус не забирает). Правило Hyprland
-  для него не требуется (старое правило `blood-dictation-tui` в
-  `~/.config/hypr/hyprland.lua` относится к legacy `foot --tui`).
+- OSD — резидентный плагин Omarchy shell (Quickshell): симлинк
+  `~/.config/omarchy/plugins/medellin17.blood-dictation -> <repo>/deploy/omarchy-plugin/blood-dictation`
+  и id `medellin17.blood-dictation` в `~/.config/omarchy/shell.json` → `"plugins"`
+  (hot-reload). Демон подключается к его сокету
+  `$XDG_RUNTIME_DIR/blood-dictation-osd.sock`; fallback — прежний
+  `python3 <repo>/deploy/blood-overlay.py <sock>` (GTK4/layer-shell, только
+  если плагин недоступен): слой `overlay`, namespace
+  `blood-dictation-overlay`, снизу по центру, отступ 67 px,
+  `keyboard_mode = none` (фокус не забирает). Правило Hyprland не требуется
+  (старое правило `blood-dictation-tui` в `~/.config/hypr/hyprland.lua`
+  относится к legacy `foot --tui`).
   Вид по мотивам Handy: скруглённая карточка (фон/текст/акцент/рамка берутся
   из `~/.local/state/omarchy/current/theme/colors.toml`), компактная пилюля
   184px (216px в работе), раскрытая панель 392px: сверху — только текущая
   фраза курсивом (кап 64px, мигающая каретка), снизу — строка 40px:
   точка-акцент (пульс), волна из 9 столбиков по реальному RMS микрофона,
-  таймер и ✕. Зависимости: `python3-gi`, `gtk4`, `gtk4-layer-shell`;
-  рендерер cairo (`GSK_RENDERER=cairo`) — PSS ~47 МБ, процесс живёт только
-  во время сессии. Клик по ✕ (с hover-подсветкой) отменяет диктовку: шлёт
+  таймер и ✕ (в shell-плагине — `PanelWindow` по размеру карточки, без
+  отдельного процесса; +~4 МБ PSS `omarchy-shell` на время показа).
+  Fallback требует `python3-gi`, `gtk4`, `gtk4-layer-shell`; процесс живёт
+  только во время сессии (PSS ~47 МБ). Клик по ✕ (с hover-подсветкой) отменяет диктовку: шлёт
   `0x02` в основной сокет → `DaemonEvent.Cancel` → тихо IDLE, без вставки и
   без ошибки, OSD закрывается; то же из CLI — `blood_dictation --cancel`.
 

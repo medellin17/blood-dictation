@@ -818,7 +818,7 @@ priv fn peer_socket_gone(sock: str) -> bool needs { std.sys.Unix, std.sys.Net } 
 }
 
 test "UiBridge.Foot: attach snapshot, bounded queue flush, close+unlink" {
-    let st = ui_foot_state_new()
+    let st = ui_foot_state_new_local()
     provide { std.sys.Host, UiBridge.Foot(move st) } {
         let path_opt: Option<str> = tui_socket_path()
         assert path_opt is .Some
@@ -865,7 +865,7 @@ test "UiBridge.Foot: attach snapshot, bounded queue flush, close+unlink" {
 }
 
 test "UiBridge.Foot: tick attaches before first interim and state updates snapshot" {
-    let st = ui_foot_state_new()
+    let st = ui_foot_state_new_local()
     provide { std.sys.Host, UiBridge.Foot(move st) } {
         let path_opt: Option<str> = tui_socket_path()
         assert path_opt is .Some
@@ -913,7 +913,7 @@ test "UiBridge.Foot: tick attaches before first interim and state updates snapsh
 }
 
 test "UiBridge.Foot: error dwells ≥2s then cleanup+unlink" {
-    let st = ui_foot_state_new()
+    let st = ui_foot_state_new_local()
     provide { std.sys.Host, UiBridge.Foot(move st) } {
         let path_opt: Option<str> = tui_socket_path()
         assert path_opt is .Some

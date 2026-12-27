@@ -34,9 +34,16 @@ journalctl --user -u blood-dictation --no-pager
   raw `BidiGenerateContent` (SMART, PCM 16 kHz s16le mono, 3200 B/100 мс).
 - `src/mic.blood`, `src/alsa.blood` — ALSA FFI (`snd_pcm_start` обязателен).
 - `src/focus.blood`, `src/deliver.blood` — Hyprland focus + `wl-copy`/`wtype`.
-- `src/uibridge.blood` — сокет OSD (кадры `S/I/D/E/L/C`), `level` (RMS).
-- `deploy/blood-overlay.py` — живой OSD: GTK4 + layer-shell, стиль Handy,
-  цвета из темы Omarchy; `src/ui.blood` — legacy TUI (`--tui`) и парсер кадров.
+- `src/uibridge.blood` — сокет OSD (кадры `S/I/D/E/L/C`), `level` (RMS);
+  сначала подключается к резидентному OSD Omarchy shell
+  (`$XDG_RUNTIME_DIR/blood-dictation-osd.sock`, кадры hex-строкой на строку),
+  иначе fallback на `deploy/blood-overlay.py`.
+- `deploy/omarchy-plugin/blood-dictation/` — резидентный OSD-плагин Omarchy
+  shell (Quickshell: `SocketServer` + маленький `PanelWindow` по размеру
+  карточки); на этой машине слинкован в
+  `~/.config/omarchy/plugins/medellin17.blood-dictation` и включён в
+  `~/.config/omarchy/shell.json`. `deploy/blood-overlay.py` — fallback OSD
+  (GTK4 + layer-shell); `src/ui.blood` — legacy TUI (`--tui`) и парсер кадров.
 - `tray/` — трей на Blood (`tray/src/main.blood`, `tray/src/dbus.blood` — свой
   минимальный D-Bus wire-кодек; сборка `cd tray && blood build -o ../blood_tray`,
   тесты 4/4); `deploy/blood-dictation-tray.service` запускает `blood_tray`.
