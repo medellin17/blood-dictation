@@ -2,7 +2,8 @@
 
 Дата: 2026-12-27. Машина: Hyprland 0.56 (Lua), Omarchy, ядро Arch,
 монитор DP-2 2560×1440@180. Бинарник: `blood build -o blood_dictation`
-(Blood v0.0.23), systemd `--user` сервис `blood-dictation`.
+(Blood v0.0.23; после миграции на v0.0.25 — §6), systemd `--user` сервис
+`blood-dictation`.
 
 Статусы: `ПОДТВЕРЖДЕНО` — замер personally по journal/systemd/ps;
 `НЕ СНЯТО` — данных для статистики недостаточно.
@@ -143,3 +144,31 @@ null sink выгружен.
   toggle не опрашивается (нажатие откладывается либо, в CONNECTING, отменяет
   сессию). Статистически не воспроизведено; отдельная задача, не закрыта
   этой карточкой.
+
+## 6. Замер после миграции Blood v0.0.23 → v0.0.25 (2026-12-27)
+
+Стенд: null-sink `blood_probe` (`default source = blood_probe.monitor`),
+WAV `/home/medellin17/.local/share/com.pais.handy/recordings/handy-1797667166.wav`
+(16 kHz s16le mono, 6.8 с), цель вставки — окно GTK4 `Gtk.TextView`
+(`Ctrl+V` обрабатывается штатно). После замеров default source возвращён на
+`alsa_input.usb-C-Media_Electronics_Inc._USB_Audio_Device-00.mono-fallback`,
+null-sink выгружен, `blood-overlay.py`/`foot` завершены. Все цифры —
+`ПОДТВЕРЖДЕНО` по `journalctl --user -u blood-dictation` (`perf stage=`),
+один устойчивый прогон:
+
+| Метрика | v0.0.25 | Ориентир v0.0.23 (§5) | Статус |
+|---|---|---|---|
+| `toggle_handle` | 13 мс | 11–15 мс | ПОДТВЕРЖДЕНО |
+| `est_tls` | 215 мс | 190–380 мс | ПОДТВЕРЖДЕНО |
+| `hotkey → Ready` (`total_ms`) | 543 мс | 520–560 мс | ПОДТВЕРЖДЕНО |
+| `stop → paste_sent` (`deliver_paste total_ms`) | 34 мс | ~34 мс | ПОДТВЕРЖДЕНО |
+| `deliver` | `clipboard_owned=true`, `focus_restored=true`, `paste_sent` | — | ПОДТВЕРЖДЕНО |
+
+Примечания:
+- Первый же прогон на v0.0.25 дал сетевой выброс `est_tls 2103 мс`,
+  `hotkey→Ready 4032 мс` (сессия до Ready); повторный прогон — 543 мс.
+  Отнести выброс к компилятору оснований нет (`ГИПОТЕЗА`: сетевой RTT).
+- Отмена (`--cancel`): `cancel state=IDLE`, буфер `wl-paste` не изменён,
+  вставки нет, оверлей закрыт (`ПОДТВЕРЖДЕНО`).
+- Вставка проверена в GTK4-приёмнике: `paste_gtk.txt` и `wl-paste` совпали
+  с транскриптом (`ПОДТВЕРЖДЕНО`).

@@ -1,11 +1,14 @@
 # Wire-контракт: gemini-transcribe-live-1 через raw WebSocket
 
 > Карточка 1 PLAN.md. Дата: 2026-12-26.
-> Blood `v0.0.23` (`blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)`),
-> зависимости запинены в `package.lock` на тег `v0.0.23`
-> (commit `f3fc22cb0beab5bef698feaf274a7d472deb61af`).
-> Все сигнатуры Blood сняты `blood map --sig` по v0.0.23-стору и сверены
-> с исходниками; все поля протокола — по официальному reference.
+> Проект мигрирован на Blood `v0.0.25` (`blood 0.0.25 (store vintage #e480e909)`),
+> зависимости запинены в `package.lock` на тег `v0.0.25`
+> (commit `427981f4d5a53da52eaa1f70b75170bd23c2de46`); глобальный
+> `~/.blood/default` остаётся `v0.0.23`. Сигнатуры Blood в §6 сняты
+> `blood map --sig` по v0.0.23-стору и сверены с исходниками (при миграции
+> на v0.0.25 код не менялся, API использованных вызовов совместим —
+> `check`/`lint`/`test`/`build` зелёные); все поля протокола — по
+> официальному reference.
 > Статусы: `ПОДТВЕРЖДЕНО` — проверено лично (код/тест/вывод инструмента).
 
 ## 1. Эндпоинт и аутентификация
@@ -186,7 +189,7 @@ Warning-блок «120-second client inactivity timeout».
 Маппер ошибок проекта (SPEC §4) обязан исключать `1008`-причины из «пустого
 финаля» и не логировать URL с ключом (см. раздел 1 про `BadUrl`).
 
-## 6. Сигнатуры Blood (v0.0.23)
+## 6. Сигнатуры Blood (сняты по v0.0.23)
 
 Источник сигнатур: `blood map --sig` по v0.0.23-стору (выполнено в корне
 проекта, вывод сохранён и сверен с исходниками dev-ветви
@@ -762,11 +765,43 @@ Blood requires Clang 16+»). Причина: без компилятора `bloo
   Детали и замеры — §9.3. Источник: `deploy/blood-overlay.py`,
   `src/uibridge.blood`, `src/main.blood`, `src/ui.blood`, `src/ui_tests.blood`.
 
+### 9.8 Миграция компилятора Blood v0.0.23 → v0.0.25 (2026-12-27)
+
+Все факты — `ПОДТВЕРЖДЕНО` на ветке `upgrade-blood-0.0.25`:
+
+- `blood toolchain install 0.0.25` установил тулчейн в
+  `~/.blood/toolchains/v0.0.25/blood`; `~/.blood/default` не менялся
+  (`readlink -f` → `~/.blood/toolchains/v0.0.23`), вне проекта
+  `blood --version` → `0.0.23`.
+- Пин проекта: `toolchain: "0.0.25"` в `package.blood` (`blood toolchain use
+  0.0.25`); в корне проекта `blood --version` → `0.0.25`.
+- `blood pkg update`: обновлены 12 записей `package.lock`, у `http`, `tui`,
+  `audio` появился `ref: "refs/tags/v0.0.25"`, commit
+  `427981f4d5a53da52eaa1f70b75170bd23c2de46`.
+- Миграция: `blood rewrite --to 0.0.24 --from 0.0.23 --apply --allow-dirty` —
+  `0 files changed, 43 notes` (заметки о `http.Pool.close/send/clear` —
+  ложные срабатывания на одноимённых методах; фактического `http.Pool` в коде
+  нет); `blood rewrite --to 0.0.25 --from 0.0.24` — `0 files would change`.
+  Ручных правок кода, протокола OSD/демона и поведения не потребовалось.
+- Проверки: `blood check` ok; `blood lint` exit 0 (7 принятых advice,
+  0 warning — как в базе); `blood test` 58/58 passed; `blood build -o
+  blood_dictation` ok.
+- Живой прогон через null-sink (WAV 6.8 с, GTK4-приёмник для вставки):
+  OSD-оверлей появился (карточка 184px, текст курсивом, 9-столбиковая волна,
+  таймер, ✕ — скриншоты `grim`), `stop→paste` вставил текст в окно-приёмник и
+  оставил его в `wl-paste`; отдельный прогон с `--cancel` — тихий IDLE, буфер
+  не изменён, вставки нет, оверлей закрыт. `perf stage=` (устойчивый прогон):
+  `toggle_handle 13 мс`, `est_tls 215 мс`, `hotkey→Ready 543 мс`,
+  `stop→paste 34 мс` — в пределах ориентира v0.0.23. Первый прогон дал
+  сетевой выброс `est_tls 2103 мс` / `Ready 4032 мс` (повторный прогон —
+  543 мс; на код не списывается). Default source восстановлен, null-sink
+  выгружен, `blood-overlay.py`/`foot` после сессий не остались.
+
 ## 10. Источники
 
 - Blood: `anomalyco/blood` dev `ce7b7a9ae12bccac1397bf9c4e6d2bdb6b6eb5d8`
-  (sparse-клон `/tmp/opencode/blood-src`), запиненный тег `v0.0.23@f3fc22cb`
-  в `package.lock`; `blood map --sig` v0.0.23-стора;
+  (sparse-клон `/tmp/opencode/blood-src`), теги `v0.0.23@f3fc22cb` и
+  `v0.0.25@427981f4` в `package.lock`; `blood map --sig` v0.0.23-стора;
   `~/.blood/toolchains/v0.0.23/share/skill/SKILL.md`;
   `docs/guide/ffi.md`, `pkg/http/README.md`, `pkg/http/client/ws_client.blood`,
   `pkg/http/websocket.blood`, `pkg/http/h1/socket.blood`, `pkg/http/tls_service.blood`,

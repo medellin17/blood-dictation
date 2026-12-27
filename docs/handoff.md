@@ -32,7 +32,8 @@ satella2-memory — не трогать. Вне каталога проекта 
   daemon_error_message / map_error вырезает URL и значение ключа; строка
   «key=» в логах запрещена.
 - Зависимости только http, tui, audio (package.blood/package.lock,
-  Blood v0.0.23). Временные файлы — только /tmp/opencode.
+  Blood v0.0.25; пин `toolchain: "0.0.25"` в package.blood, глобальный
+  ~/.blood/default остаётся v0.0.23). Временные файлы — только /tmp/opencode.
 - Статусы утверждений: ПОДТВЕРЖДЕНО / ГИПОТЕЗА / ОПРОВЕРГНУТО.
   Каждый факт в docs/wire-contract.md сопровождать источником.
 - commit/push/force-push/удаление кода или доков — только по явной команде
@@ -68,8 +69,10 @@ OPERATIONS, INDEX, ADR, knowledge — см. INDEX.md). Работают: рез�
 исходное окно, отсечение ответов-отказов и не-речи (live_is_assistant_refusal,
 live_is_non_speech), `wtype -M ctrl v -m ctrl`, reap зомби `waitpid(-1, WNOHANG)`.
 Скорость (2026-12-27): toggle_handle 11–13 мс, TLS 186–383 мс, hotkey→Ready
-~520–555 мс, stop→paste ~33 мс; P2 (неблокирующий handshake/предподключение)
-в docs/perf-plan.md.
+~520–555 мс, stop→paste ~33 мс; после миграции на Blood v0.0.25 (ветка
+upgrade-blood-0.0.25, код не менялся): toggle_handle 13 мс, TLS 215 мс,
+hotkey→Ready 543 мс, stop→paste 34 мс; P2 (неблокирующий
+handshake/предподключение) в docs/perf-plan.md.
 Отклонения от SPEC/PLAN: CTRL+SPACE вместо SUPER+SPACE; wl-copy --sensitive
 вместо --paste-once; трей — отдельный systemd-сервис на python-dbus;
 OSD внизу вместо полноэкранного TUI.

@@ -2,7 +2,7 @@
 
 Голосовая диктовка для Hyprland/Omarchy: нажал `CTRL+SPACE`, говоришь,
 нажал ещё раз — текст вставляется в активное окно и остаётся в буфере обмена.
-Работает на [Blood](https://github.com/anomalyco/blood) `v0.0.23`:
+Работает на [Blood](https://github.com/anomalyco/blood) `v0.0.25`:
 нативный демон с ALSA-захватом и raw WebSocket к
 `gemini-transcribe-live-1` (`BidiGenerateContent`).
 

@@ -1,5 +1,24 @@
 # Changelog
 
+## 2026-12-27 — миграция Blood v0.0.23 → v0.0.25
+
+- Тулчейн `0.0.25` установлен рядом с `0.0.23`; глобальный
+  `~/.blood/default` не менялся (остаётся `v0.0.23`).
+- Пин проекта: `toolchain: "0.0.25"` в `package.blood`; `blood pkg update`
+  перевёл `http`/`tui`/`audio` (и транзитивные пакеты) на тег `v0.0.25`
+  в `package.lock` (commit `427981f4`).
+- `blood rewrite --to 0.0.24 --from 0.0.23 --apply --allow-dirty`: 0 файлов
+  изменено, 43 заметки (ложные срабатывания на методах `close`/`send`/`clear`;
+  `http.Pool` в коде нет). Правила `0.0.25` — 0 изменений. Ручных правок
+  кода, протокола и поведения не потребовалось.
+- Проверки: `blood check` ok, `blood lint` exit 0 (7 advice, 0 warning),
+  `blood test` 58/58 passed, `blood build -o blood_dictation` ok.
+- Живой null-sink прогон: OSD (карточка, текст, волна, таймер), вставка в
+  GTK4-приёмник, буфер `wl-paste`, отмена `--cancel` без вставки/изменения
+  буфера. Перф: `toggle_handle 13 мс`, `est_tls 215 мс`,
+  `hotkey→Ready 543 мс`, `stop→paste 34 мс` — в пределах ориентира v0.0.23.
+  Default source восстановлен, null-sink выгружен, зависших процессов нет.
+
 ## 2026-12-27 — OSD-оверлей в стиле Handy (GTK4 layer-shell)
 
 - Живой OSD заменён с `foot`-терминала на нативный оверлей
