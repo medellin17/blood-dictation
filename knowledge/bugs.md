@@ -2,6 +2,16 @@
 
 append-only; новые записи сверху. Дата, источник (`файл:строка`/journal/живой тест).
 
+## 2026-12-27 — стоп диктовки возвращает в окно старта
+- Симптом: CTRL+SPACE в окне A, переключение в B, CTRL+SPACE в B — фокус и
+  вставка возвращаются в A.
+- Корень: `target_addr` фиксировался только в `daemon_idle_effects` на старте;
+  `daemon_recording_effects(.Toggle)` цель не обновлял.
+- Фикс: на `.Toggle` в `RECORDING` `FocusGuard.capture_target()` заново
+  записывает `target_addr` — окно, где нажат стоп; `restore` подтверждает его.
+- Источник: `src/daemon.blood`, `src/daemon_tests.blood` (`handle: stop toggle
+  re-captures target`), `blood test` 59/59.
+
 ## 2026-12-27 — демон зависает после первой сессии, systemd `deactivating`
 - Симптом: после сессии `--toggle` висят, CPU ~20%, `systemctl stop` не
   завершает сервис (`stop-sigterm`), зомби `foot` копятся.

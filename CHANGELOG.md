@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-27 — вставка в окно, где нажат стоп
+
+- Целевое окно перезахватывается на повторном CTRL+SPACE в `RECORDING`: если
+  переключиться в другое окно во время диктовки, текст вставляется в текущее
+  окно, а не возвращает фокус в окно старта. Захват на старте (`IDLE`)
+  сохранён; автостоп (`LimitReached`) — без изменений. `blood check` ok,
+  `blood lint` 7 advice, `blood test` 59/59, сборка ok; сервис перезапущен.
+- Источник: `src/daemon.blood`, `src/daemon_tests.blood`,
+  `docs/wire-contract.md` §9.4.
+
 ## 2026-12-27 — резидентный OSD в Omarchy shell вместо Python/GTK4
 
 - Добавлен плагин `deploy/omarchy-plugin/blood-dictation/` (Quickshell,

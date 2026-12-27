@@ -372,11 +372,16 @@ priv fn daemon_connecting_effects(mut d: Daemon, event: DaemonEvent)
 /// закрыть ALSA); Interim/Document →UiBridge; keepalive — кадр тишины;
 /// ошибка → IDLE без вставки (PLAN lines 71-75).
 priv fn daemon_recording_effects(mut d: Daemon, event: DaemonEvent)
-    needs { UiBridge, PcmDevice, std.sys.Random, std.sys.Clock } {
+    needs { UiBridge, FocusGuard, PcmDevice, std.sys.Random, std.sys.Clock } {
     let cur: DaemonState = d.state
     let next: DaemonState = daemon_next(cur, event)
     match event {
         .Toggle => {
+            // Стоп мог прийти из другого окна (пользователь переключился,
+            // пока шла запись): перезахватываем активное окно, чтобы текст
+            // ушёл туда, где нажат хоткей, а не в окно старта.
+            let cap: Option<str> = FocusGuard.capture_target() ?? Option.None
+            d.target_addr = cap
             let lerr: Option<LiveError> = daemon_begin_finalize(mut d)
             if lerr is .Some {
                 let .Some(le) = lerr else { d.state = next; return () }

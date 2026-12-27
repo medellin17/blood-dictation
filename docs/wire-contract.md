@@ -670,8 +670,11 @@ Blood requires Clang 16+»). Причина: без компилятора `bloo
 
 ### 9.4 FocusGuard и Sink (доставка)
 
-- `FocusGuard.capture_target()` → `hyprctl activewindow -j` → поле `address`
-  в момент toggle (до spawn TUI). `restore(addr)` в Hyprland 0.56 Lua:
+- `FocusGuard.capture_target()` → `hyprctl activewindow -j` → поле `address`:
+  при старте (toggle в IDLE, до spawn TUI) и повторно на стопе (toggle в
+  RECORDING). Вставка идёт в окно, где нажат стоп; старт в A, переключение в
+  B, стоп в B → вставка в B (живой сценарий 2026-12-27). `restore(addr)` в
+  Hyprland 0.56 Lua:
   **требуется `hl.dispatch(hl.dsp.focus({window='address:<addr>'}))`** —
   голый `eval "hl.dsp.focus(...)"` возвращает диспетчер и отвечает `ok`,
   но фокус не переносит (паттерн `/usr/share/omarchy/default/hypr/monitor-workspaces.lua:332`).

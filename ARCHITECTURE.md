@@ -30,7 +30,8 @@ CTRL+SPACE → --toggle → Unix-сокет → Daemon.handle(.Toggle)
   poll-цикл: ALSA fd + toggle-сокет + сигналы; WS-probe; TX; таймеры;
   после каждого PCM-куска — UiBridge.level(RMS 0..255)
 → Ready (setupComplete) → Recording → activityStart → pre-roll → PCM 3200 B
-→ повторный CTRL+SPACE → Finalizing (activityEnd, мик. закрыт, OSD закрыт сразу)
+→ повторный CTRL+SPACE → Finalizing (перезахват target — текущее окно,
+  activityEnd, мик. закрыт, OSD закрыт сразу)
 → Final → Sink.deliver (wl-copy → проверка → focus → wtype Ctrl+V) → Idle
 ```
 
@@ -89,6 +90,9 @@ CTRL+SPACE → --toggle → Unix-сокет → Daemon.handle(.Toggle)
   `deploy/blood-overlay.py` (fallback) и legacy `src/ui.blood --tui`.
 - **Доставка синхронна в конце сессии:** суммарно ~33 мс типично; при пустом
   финале/отказе/не-речи не вставляем; без целевого окна — только `copy` в буфер.
+  Целевое окно фиксируется на старте и перезахватывается на toggle-стопе в
+  `RECORDING` (`FocusGuard.capture_target`): переключение в другое окно во
+  время диктовки вставляет текст в окно, где нажат стоп, а не в окно старта.
 - **Ошибки типизированы** (`DaemonError`, `LiveError`, `MicError`) и рендерятся
   без URL/ключа (`daemon_error_message`, `map_error`).
 
