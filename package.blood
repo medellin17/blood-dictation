@@ -27,4 +27,5 @@ Package {
         ]
         linux: Link { libs: ["asound"] }
     }
+    toolchain: "0.0.25"
 }
