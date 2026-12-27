@@ -5,8 +5,7 @@
 [OPERATIONS.md](OPERATIONS.md), [SYSTEM_INVARIANTS.md](SYSTEM_INVARIANTS.md),
 [docs/wire-contract.md](docs/wire-contract.md) (факты с источниками),
 [docs/perf-baseline.md](docs/perf-baseline.md), [docs/perf-plan.md](docs/perf-plan.md),
-[docs/handoff.md](docs/handoff.md) (бриф для чистой сессии),
-[.context/card4-report.md](.context/card4-report.md) (итог и бэклог).
+[docs/handoff.md](docs/handoff.md) (бриф для чистой сессии).
 Не редактировать `SPEC.md` и `PLAN.md` без явной команды.
 
 ## Стек и команды

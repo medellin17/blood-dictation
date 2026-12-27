@@ -135,7 +135,7 @@ as ABORTED») — источники: [api/live](https://ai.google.dev/api/live)
 `{\n  "setupComplete": {}\n}\n`. Вывод: Google Live доставляет JSON-сообщения
 сервера **бинарными WS-кадрами**, поэтому `LiveTranscriber.feed` разбирает
 `WsMessage.Binary` тем же парсером, что и `Text`
-(источник: живой smoke, дамп в `.context/card3-report.md`; до фикса бинарные
+(источник: живой smoke 2026-12-26; до фикса бинарные
 кадры игнорировались → `setupComplete` не обрабатывался, сессия висела в
 CONNECTING ~8 с и обрывалась).
 
@@ -590,7 +590,7 @@ Blood requires Clang 16+»). Причина: без компилятора `bloo
   `PassEnvironment=WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE XDG_RUNTIME_DIR`,
   `Restart=on-failure`; `systemctl --user is-active` = active). Ключ
   `GEMINI_API_KEY` читается только из env-файла, в журнал не попадает
-  (источник: `deploy/blood-dictation.service`, `.context/card4-report.md`,
+  (источник: `deploy/blood-dictation.service`,
   `journalctl --user -u blood-dictation`).
 - Хоткей — **CTRL+SPACE** (решение пользователя, отменяет SUPER+SPACE из SPEC;
   SUPER+SPACE возвращён Omarchy menu): `~/.config/hypr/bindings.lua:96`
@@ -680,7 +680,7 @@ Blood requires Clang 16+»). Причина: без компилятора `bloo
 - **Отклонение от PLAN seam 5**: `wl-copy --sensitive` (plain) вместо
   `wl-copy --paste-once`. Живой тест: `--paste-once` выходит после stdin
   и не обслуживает paste (`wl-paste` пуст); plain `--sensitive` форкается
-  и отдаёт буфер. Источник: `.context/card4-report.md`, wl-clipboard 2.3.0
+  и отдаёт буфер. Источник: живой тест 2026-12-26, wl-clipboard 2.3.0
   (`wl-copy --help`: `--sensitive` = «Hint that the content is sensitive»).
 - Ключевые исправления доставки (`src/deliver.blood`), все проверены живо:
   1. `std.sys.IoChild.detach()` вместо `abort()`: `abort()` при
@@ -821,4 +821,4 @@ Blood requires Clang 16+»). Причина: без компилятора `bloo
 - Референс: `Project-Systems/satella2/satella/agent/gemini_live_transcribe.py:29-45,190-325`.
 - Система: `/usr/include/alsa/asoundlib.h`, `/usr/include/alsa/pcm.h`,
   `/usr/lib/libasound.so.2` (ldconfig).
-- Проект: `SPEC.md`, `PLAN.md` (Карточка 1), `.context/plan-review-report-3.md`.
+- Проект: `SPEC.md`, `PLAN.md` (Карточка 1).

@@ -21,7 +21,7 @@ satella2-memory — не трогать. Вне каталога проекта 
 - SPEC.md, PLAN.md (Карточка 4: 229-281, Карточка 5: 285-298; таблица
   переходов: 64-79; Architecture: 8-122) — НЕ редактировать SPEC.md/PLAN.md
 - docs/wire-contract.md (§9 — факты Карточки 4 с источниками),
-  docs/perf-baseline.md, .context/card4-report.md (итог + бэклог)
+  docs/perf-baseline.md
 - src/main.blood (демон, poll-цикл, daemon_establish), src/daemon.blood,
   src/live.blood, src/deliver.blood, src/focus.blood, src/mic.blood,
   src/uibridge.blood, src/ui.blood, deploy/*.service, deploy/blood-tray.py
@@ -111,7 +111,7 @@ hl.dispatch(hl.dsp.focus(...)) вместо hl.dsp.focus.
    blood_dictation; при изменении демона — systemctl --user restart
    blood-dictation и живой прогон с возвратом default source.
 4. Обновить docs/wire-contract.md (факты с источниками),
-   docs/perf-baseline.md (если замерял), .context/card4-report.md.
+   docs/perf-baseline.md (если замерял), CHANGELOG.md.
 
 === Формат ответа ===
 Коротко: что изменилось для пользователя; таблица «проверка → команда →

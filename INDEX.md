@@ -25,5 +25,3 @@ last_verified: 2026-12-27
 | [knowledge/patterns.md](knowledge/patterns.md) | Грабли и обходы (Blood, Hyprland, Wayland) | Правки в этих зонах |
 | [SPEC.md](SPEC.md), [PLAN.md](PLAN.md) | Рабочие артефакты задачи (не редактировать без команды) | Требования и карточки |
 | [deploy/](deploy/) | systemd-юниты, трей-helper, hyprland-бинды | Деплой |
-
-Рабочие отчёты и внутренние заметки — в `.context/` (не канон).
