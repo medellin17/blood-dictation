@@ -125,6 +125,10 @@ priv layer UiFixture(move st: std.sync.Shared<std.sync.Mutex<UiFakeState>>): UiB
         })
         true
     }
+    fn tick() { () }
+    fn state(state: DaemonState) {
+        let _s: DaemonState = state
+    }
     fn interim(text: str) {
         let _t: str = text
         std.sync.Shared.with_mutex<UiFakeState, ()>(st, |mut s: UiFakeState| { s.interim_count += 1 })
@@ -173,12 +177,20 @@ priv layer FocusFixture(move st: std.sync.Shared<std.sync.Mutex<FocusFakeState>>
 /// Записывающее состояние Sink-фейка: `deliver_ok` — успех или DeliverError.
 priv struct SinkFakeState {
     priv deliver_calls: u64 = 0,
+    priv copy_calls: u64 = 0,
     priv last_text: str = "",
     priv last_addr: str = "",
     priv deliver_ok: bool = true,
 }
 
 priv layer SinkFixture(move st: std.sync.Shared<std.sync.Mutex<SinkFakeState>>): Sink {
+    fn copy(text: str) -> bool {
+        std.sync.Shared.with_mutex<SinkFakeState, ()>(st, |mut s: SinkFakeState| {
+            s.copy_calls += 1
+            s.last_text = text.clone()
+        })
+        true
+    }
     fn deliver(text: str, target_addr: str) -> bool fails { DaemonError } {
         std.sync.Shared.with_mutex<SinkFakeState, ()>(st, |mut s: SinkFakeState| {
             s.deliver_calls += 1
@@ -388,7 +400,8 @@ test "handle: empty final in FINALIZING — not pasted, error, IDLE" {
     assert delivers == 0
     assert errors == 1
     assert last_err == "пустая расшифровка"
-    assert closes == 0
+    // OSD закрыт сразу на stop (FINALIZING), не ждёт финала/ошибки.
+    assert closes == 1
 }
 
 test "handle: final pastes to target and closes TUI" {
@@ -556,8 +569,12 @@ test "handle: final without target window — FocusLost, no blind paste" {
         assert daemon_state(d) is .Idle
     }
     let delivers: u64 = std.sync.Shared.with_mutex<SinkFakeState, u64>(sst, |mut s: SinkFakeState| -> u64 { s.deliver_calls })
+    let copies: u64 = std.sync.Shared.with_mutex<SinkFakeState, u64>(sst, |mut s: SinkFakeState| -> u64 { s.copy_calls })
+    let copied_text: str = std.sync.Shared.with_mutex<SinkFakeState, str>(sst, |mut s: SinkFakeState| -> str { s.last_text.clone() })
     let last_err: str = std.sync.Shared.with_mutex<UiFakeState, str>(ust, |mut s: UiFakeState| -> str { s.last_error.clone() })
     assert delivers == 0
+    assert copies == 1
+    assert copied_text == "текст"
     assert last_err == "целевое окно недоступно"
 }
 
@@ -597,7 +614,7 @@ test "handle: deliver failure — error, no double paste" {
     let closes: u64 = std.sync.Shared.with_mutex<UiFakeState, u64>(ust, |mut s: UiFakeState| -> u64 { s.close_count })
     assert delivers == 1
     assert last_err == "ошибка доставки текста"
-    assert closes == 0
+    assert closes == 1
 }
 
 test "handle: toggle with mic failure — error, stays IDLE, session not started" {
@@ -632,7 +649,8 @@ test "handle: toggle with mic failure — error, stays IDLE, session not started
     let caps: u64 = std.sync.Shared.with_mutex<FocusFakeState, u64>(fst, |mut s: FocusFakeState| -> u64 { s.capture_calls })
     let spawns: u64 = std.sync.Shared.with_mutex<UiFakeState, u64>(ust, |mut s: UiFakeState| -> u64 { s.spawn_calls })
     assert last_err == "микрофон недоступен"
-    assert caps == 1
+    // Микрофон открывается первым (hot-path): при отказе захват окна не нужен.
+    assert caps == 0
     assert spawns == 1
 }
 
@@ -752,6 +770,54 @@ test "UiBridge.Foot: attach snapshot, bounded queue flush, close+unlink" {
         let txt3: str = peer_read_text(peer, len3)
         assert txt3 == "doc"
         // close — 'C' + cleanup + unlink.
+        UiBridge.close()
+        let t4: u8 = peer_read_u8(peer) ?? 0xFFu8
+        assert t4 == UI_TAG_CLOSE
+        peer_close(peer)
+        assert peer_socket_gone(sock)
+    }
+}
+
+test "UiBridge.Foot: tick attaches before first interim and state updates snapshot" {
+    let st = ui_foot_state_new()
+    provide { std.sys.Host, UiBridge.Foot(move st) } {
+        let path_opt: Option<str> = tui_socket_path()
+        assert path_opt is .Some
+        let sock: str = path_opt ?? ""
+        let spawned: bool = UiBridge.spawn(.Connecting, "")
+        assert spawned
+        // TUI подключился и прислал 'A', но interim/document ещё не было.
+        let peer_fd: std.os.Fd = std.sys.Unix.connect(sock)?
+        let peer: i32 = std.os.into_raw(move peer_fd)
+        let pf: std.os.Fd = std.os.from_raw(peer)
+        let a: [u8] = "A"
+        let _sa: bool = try { std.sys.Net.send(pf, a)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        let _pf: i32 = std.os.into_raw(move pf)
+        // Poll-тик демона: ранний attach + снапшот Connecting/"".
+        UiBridge.tick()
+        let t1: u8 = peer_read_u8(peer) ?? 0xFFu8
+        assert t1 == UI_TAG_SNAPSHOT
+        let s1: u8 = peer_read_u8(peer) ?? 0xFFu8
+        assert s1 == daemon_state_byte(.Connecting)
+        let l1: u64 = peer_read_len(peer)
+        assert l1 == 0u64
+        // Ready → RECORDING: Snapshot с новым состоянием, текст сохранён.
+        UiBridge.interim("привет")
+        let t2: u8 = peer_read_u8(peer) ?? 0xFFu8
+        assert t2 == UI_TAG_INTERIM
+        let l2: u64 = peer_read_len(peer)
+        let x2: str = peer_read_text(peer, l2)
+        assert x2 == "привет"
+        UiBridge.state(.Recording)
+        let t3: u8 = peer_read_u8(peer) ?? 0xFFu8
+        assert t3 == UI_TAG_SNAPSHOT
+        let s3: u8 = peer_read_u8(peer) ?? 0xFFu8
+        assert s3 == daemon_state_byte(.Recording)
+        let l3: u64 = peer_read_len(peer)
+        let x3: str = peer_read_text(peer, l3)
+        assert x3 == "привет"
         UiBridge.close()
         let t4: u8 = peer_read_u8(peer) ?? 0xFFu8
         assert t4 == UI_TAG_CLOSE

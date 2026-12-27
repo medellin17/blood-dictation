@@ -11,14 +11,14 @@
 namespace blood_dictation
 
 /// Слайс poll-цикла: WS-probe не чаще, чем раз в POLL_SLICE_MS.
-priv const POLL_SLICE_MS: u64 = 25
+priv const POLL_SLICE_MS: u64 = 5
 
 /// Окно ожидания WS-пробы. fd сокета НЕ в poll-цикле демона (http.Socket
 /// владеет собственным poller'ом), поэтому проба — единственный способ
 /// забрать пришедшие данные; дедлайн `now` истечает до того, как socket_fill
 /// проверит fd, и ответ сервера не читается вовсе (живой смоук карточки 4:
 /// Ready не пришёл за 10 с). Рабочее значение — как в live_smoke (30 мс).
-priv const WS_PROBE_WAIT_NS: u64 = 30_000_000
+priv const WS_PROBE_WAIT_NS: u64 = 2_000_000
 
 /// Конец сессии: Idle (машина вернулась в IDLE) или Signaled (SIGTERM/SIGINT).
 @derive(std.Eq, std.Show, Copy)
@@ -49,7 +49,7 @@ pub fn daemon_socket_path() -> Option<str> needs { std.sys.Env } {
     Option.Some(path)
 }
 
-pub fn main() fails { std.sys.IoError } {
+pub fn main() needs { std.sys.ProcSys } fails { std.sys.IoError } {
     provide { std.sys.Host, Alsa, PcmDevice.Alsa, FocusGuard.Hyprland, Sink.Real, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
         let args: Vec<str> = std.os.args()
         let mode: str = app_mode_of(args)
@@ -107,7 +107,7 @@ priv fn toggle_client() needs { std.sys.Host } fails { std.sys.IoError } {
 /// Демон: ключ из окружения, сокет 0600, внешний цикл (unix + сигналы).
 /// Каждый toggle с состоянием != IDLE запускает сессию (daemon_session).
 priv fn daemon_main()
-    needs { std.sys.Host, FocusGuard, Sink, PcmDevice } fails { std.sys.IoError } {
+    needs { std.sys.Host, FocusGuard, Sink, PcmDevice, std.sys.ProcSys } fails { std.sys.IoError } {
     let key: str = match std.sys.Env.var("GEMINI_API_KEY") {
         .Some(k) => k.clone(),
         .None => "",
@@ -154,11 +154,13 @@ priv fn daemon_main()
                 if ev.token.raw == 1u64 && ev.readable {
                     let client_raw: i32 = daemon_accept_toggle(listen_raw)
                     if client_raw >= 0 {
+                        let t_toggle: u64 = std.sys.Clock.now()
                         daemon_serve_toggle(mut d, client_raw)
                         if !(daemon_state(d) is .Idle) {
-                            let se: SessionEnd = daemon_session(mut d, listen_raw, watch)?
+                            let se: SessionEnd = daemon_session(mut d, listen_raw, watch, t_toggle)?
                             if se is .Signaled { quit = true }
                         }
+                        daemon_reap_children()
                     }
                 }
                 if ev.token.raw == 2u64 {
@@ -212,7 +214,12 @@ priv fn daemon_serve_toggle(mut d: Daemon, client_raw: i32)
         daemon_close_fd(client_raw)
         return ()
     }
+    let t_handle0: u64 = std.sys.Clock.now()
     daemon_handle(mut d, .Toggle)
+    let t_handle1: u64 = std.sys.Clock.now()
+    if daemon_state(d) is .Connecting {
+        daemon_log("perf stage=toggle_handle dt_ms=${(t_handle1 - t_handle0) / 1_000_000}")
+    }
     let sb: u8 = daemon_state_byte(daemon_state(d))
     let cf2: std.os.Fd = std.os.from_raw(client_raw)
     let _w: bool = try { std.sys.Net.send(cf2, [sb])?; true } catch {
@@ -227,6 +234,22 @@ priv fn daemon_serve_toggle(mut d: Daemon, client_raw: i32)
         true
     } catch {
         std.sys.IoError { .. } => false
+    }
+}
+
+/// Пожать завершившихся потомков (detached foot/wl-copy): иначе они копятся
+/// зомби и держат ресурсы ядра. Неблокирующе: waitpid(-1, &st, WNOHANG) в
+/// цикле, ПОКА pid > 0 (wait_no_reap — это WNOWAIT, он НЕ пожинает и зациклится).
+priv fn daemon_reap_children() needs { std.sys.ProcSys } {
+    let more: bool = true
+    while more {
+        let st: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0i32 }
+        let pid: i32 = try {
+            std.sys.ProcSys.wait(-1, mut st, std.sys.WNOHANG)?
+        } catch {
+            std.os.Errno { .. } => 0,
+        }
+        if pid <= 0 { more = false }
     }
 }
 
@@ -250,8 +273,10 @@ priv fn daemon_log(line: str) needs { std.sys.Stdio } {
 /// Установить транспорт: DNS → TCP → TLS (блокирующе, ~300 мс типично;
 /// пре-ролл микрофона копится в ALSA, не теряя первые слова).
 priv fn daemon_establish() -> http.Socket
-    needs { std.sys.Host } fails { std.sys.IoError, tls.Error, std.Malformed, std.sys.DnsError, tls.BadServerName, std.os.Errno } {
+    needs { std.sys.Host, std.sys.Stdio } fails { std.sys.IoError, tls.Error, std.Malformed, std.sys.DnsError, tls.BadServerName, std.os.Errno } {
+    let t_e0: u64 = std.sys.Clock.now()
     let addrs: Vec<str> = std.sys.Dns.resolve(WS_HOST)?
+    let t_dns: u64 = std.sys.Clock.now()
     if addrs.len() == 0 { fail std.sys.io(std.sys.IoKind.NotFound, WS_HOST) }
     let ip: std.sys.IpAddr = std.sys.IpAddr.parse(addrs[0])?
     let addr: std.sys.SocketAddr = match ip {
@@ -259,12 +284,17 @@ priv fn daemon_establish() -> http.Socket
         .V6(v6) => std.sys.SocketAddr.v6(v6, 443),
     }
     let roots: tls.TrustStore = tls.TrustStore.system()?
+    let t_trust: u64 = std.sys.Clock.now()
+    daemon_log("perf stage=est_dns dt_ms=${(t_dns - t_e0) / 1_000_000}")
+    daemon_log("perf stage=est_trust dt_ms=${(t_trust - t_dns) / 1_000_000}")
     let name: tls.ServerName = tls.ServerName.parse(WS_HOST)?
     let seed_raw: Vec<u8> = std.sys.Random.bytes(32)?
     let seed: [u8; 32] = [0u8; 32]
     for i in 0u64..32u64 { seed[i] = seed_raw[i] }
     let cfg: tls.ClientConfig = tls.ClientConfig { server_name: name, roots: roots }
     let fd: std.os.Fd = std.sys.Net.connect(addr, Option.None)?
+    let t_tcp: u64 = std.sys.Clock.now()
+    daemon_log("perf stage=est_tcp dt_ms=${(t_tcp - t_trust) / 1_000_000}")
     // Socket.handshake требует non-blocking fd (pkg/http/h1/socket.blood).
     let nb: bool = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch {
         std.sys.IoError { .. } => false
@@ -281,14 +311,17 @@ priv fn daemon_establish() -> http.Socket
     let sock: http.Socket = try { http.Socket.handshake(hs, tls_deadline)? } catch {
         _ => fail std.sys.io(std.sys.IoKind.Invalid, "")
     }
+    let t_tls: u64 = std.sys.Clock.now()
+    daemon_log("perf stage=est_tls dt_ms=${(t_tls - t_tcp) / 1_000_000}")
     return sock
 }
 
 /// Сессия: транспорт + poll-цикл (ALSA fd + unix toggle + сигналы + WS-probe
 /// + таймеры) до возврата машины в IDLE или сигнала. d.state на входе —
 /// CONNECTING; микрофон открыт; upgrade-запрос в tx.
-priv fn daemon_session(mut d: Daemon, listen_raw: i32, watch: std.sys.SignalWatcher) -> SessionEnd
+priv fn daemon_session(mut d: Daemon, listen_raw: i32, watch: std.sys.SignalWatcher, t_toggle: u64) -> SessionEnd
     needs { std.sys.Host, UiBridge, FocusGuard, Sink, PcmDevice } fails { std.sys.IoError } {
+    let t_s0: u64 = std.sys.Clock.now()
     // 1. Транспорт (блокирующе).
     let sock: http.Socket = try { daemon_establish()? } catch {
         std.sys.IoError { .. } => {
@@ -301,6 +334,8 @@ priv fn daemon_session(mut d: Daemon, listen_raw: i32, watch: std.sys.SignalWatc
         },
     }
     defer http.Socket.close(move sock)
+    let t_est: u64 = std.sys.Clock.now()
+    daemon_log("perf stage=establish dt_ms=${(t_est - t_s0) / 1_000_000} total_ms=${(t_est - t_toggle) / 1_000_000}")
     // 2. Upgrade-запрос в сокет. Отказ записи не фатален здесь: WS-probe
     //    цикла поймает обрыв (EOF/ошибка транспорта) и завершит сессию.
     let n_tx0: u64 = LiveTranscriber.tx_view(d.live).len()
@@ -313,6 +348,8 @@ priv fn daemon_session(mut d: Daemon, listen_raw: i32, watch: std.sys.SignalWatc
         tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => false,
     }
     LiveTranscriber.consume_tx(mut d.live, n_tx0)
+    let t_up: u64 = std.sys.Clock.now()
+    daemon_log("perf stage=upgrade_sent dt_ms=${(t_up - w0) / 1_000_000} total_ms=${(t_up - t_toggle) / 1_000_000}")
     // 3. Poller сессии: unix-лайнер + сигналы + ALSA fd.
     let poller: std.sys.Poller = std.sys.Poll.open()?
     std.sys.Poll.register(mut poller, listen_raw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
@@ -343,6 +380,9 @@ priv fn daemon_session(mut d: Daemon, listen_raw: i32, watch: std.sys.SignalWatc
     // раньше `quit` объединял оба случая, и каждая сессия роняла демон целиком.
     let signaled: bool = false
     while !quit {
+        // Ранний attach TUI: как только foot подключился и прислал 'A' —
+        // принять, отдать снапшот состояния/текста и далее слать кадры.
+        UiBridge.tick()
         let now: u64 = std.sys.Clock.now()
         // Таймаут wait: слайс, урезанный дедлайном CONNECTING.
         let timeout_ns: u64 = POLL_SLICE_MS * 1_000_000
@@ -439,19 +479,26 @@ priv fn daemon_session(mut d: Daemon, listen_raw: i32, watch: std.sys.SignalWatc
                             match le {
                                 .Ready => {
                                     daemon_handle(mut d, .Ready)
+                                    let t_r: u64 = std.sys.Clock.now()
                                     daemon_log("event=ready")
+                                    daemon_log("perf stage=ready total_ms=${(t_r - t_toggle) / 1_000_000} session_ms=${(t_r - t_s0) / 1_000_000}")
                                 },
                                 .Interim(t) => {
                                     daemon_handle(mut d, .Interim(t))
                                     if !saw_interim {
                                         saw_interim = true
+                                        let t_i: u64 = std.sys.Clock.now()
                                         daemon_log("event=interim")
+                                        daemon_log("perf stage=first_interim total_ms=${(t_i - t_toggle) / 1_000_000}")
                                     }
                                 },
                                 .Document(t) => daemon_handle(mut d, .Document(t)),
                                 .Final(t) => {
+                                    let t_f0: u64 = std.sys.Clock.now()
                                     daemon_handle(mut d, .Final(t))
+                                    let t_f1: u64 = std.sys.Clock.now()
                                     daemon_log("event=final")
+                                    daemon_log("perf stage=final_deliver dt_ms=${(t_f1 - t_f0) / 1_000_000} total_ms=${(t_f1 - t_toggle) / 1_000_000}")
                                 },
                                 .Error(e) => {
                                     if e is .FinalizeTimeout {

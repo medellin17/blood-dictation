@@ -1,8 +1,11 @@
 # AGENTS.md — Blood voice dictation
 
-Документация проекта: [INDEX.md](../../INDEX.md) (воркспейс),
-[docs/handoff.md](docs/handoff.md) (полный бриф для чистой сессии),
-[docs/wire-contract.md](docs/wire-contract.md) §9 (факты с источниками),
+Документация проекта: [INDEX.md](INDEX.md) (карта доков),
+[README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md),
+[OPERATIONS.md](OPERATIONS.md), [SYSTEM_INVARIANTS.md](SYSTEM_INVARIANTS.md),
+[docs/wire-contract.md](docs/wire-contract.md) (факты с источниками),
+[docs/perf-baseline.md](docs/perf-baseline.md), [docs/perf-plan.md](docs/perf-plan.md),
+[docs/handoff.md](docs/handoff.md) (бриф для чистой сессии),
 [.context/card4-report.md](.context/card4-report.md) (итог и бэклог).
 Не редактировать `SPEC.md` и `PLAN.md` без явной команды.
 
@@ -10,7 +13,8 @@
 
 Blood `v0.0.23`, `export PATH="$HOME/.blood/bin:$PATH"`, все команды из корня
 проекта. Зависимости: `http`, `tui`, `audio`; временные файлы — `/tmp/opencode`.
-Это **не** git-репозиторий; commit/push не применять.
+Git-репозиторий (ветка `master`); `blood_dictation` и `*.env` исключены в `.gitignore`.
+Commit/push — только по явной команде пользователя.
 
 ```bash
 blood check && blood lint && blood test && blood build -o blood_dictation
@@ -18,7 +22,7 @@ systemctl --user is-active blood-dictation blood-dictation-tray
 journalctl --user -u blood-dictation --no-pager
 ```
 
-`blood lint` выходит 0 при 7 принятых advice; `blood test` — 51/51 passed.
+`blood lint` выходит 0 при 7 принятых advice; `blood test` — 52/52 passed.
 
 ## Состав
 
@@ -49,7 +53,9 @@ journalctl --user -u blood-dictation --no-pager
 
 ## Текущий фокус
 
-Карточки 1–4 закрыты. Приоритет №1 в бэклоге: **«очень долго старт после
-CTRL+SPACE»** (записан в `.context/card4-report.md` и
-`docs/perf-baseline.md`). Карточка 5 не начиналась. Новую задачу начинать
-только после явного «давай» пользователя; полный бриф — `docs/handoff.md`.
+Карточки 1–4 закрыты, Карточка 5 (README/ARCHITECTURE/ADR/индекс) заведена
+2026-12-27. Оптимизация скорости P0–P1 выполнена (замеры — `docs/perf-baseline.md`
+§5; остаток — `docs/perf-plan.md`, P2: неблокирующий TLS-handshake/предподключение).
+Живые тесты — только null-sink с возвратом default source; не гонять реальный
+микрофон в тишине (ассистентские вставки). Новую задачу начинать только после
+явного «давай» пользователя; полный бриф — `docs/handoff.md`.

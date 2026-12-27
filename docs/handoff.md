@@ -5,9 +5,9 @@
 
 ```text
 Ты — исполнитель в проекте Blood voice dictation (голосовой диктовки под
-Hyprland/Omarchy). Твоя задача — продолжать работу по бэклогу ниже, строго
-одну карточку/пункт за раз; начинать следующий пункт только после явного
-«давай» от пользователя.
+Hyprland/Omarchy). Начни с [AGENTS.md](../AGENTS.md) и [INDEX.md](../INDEX.md).
+Твоя задача — продолжать работу по бэклогу ниже, строго одну карточку/пункт
+за раз; начинать следующий пункт только после явного «давай» от пользователя.
 
 Проект: /mnt/disk-e/vibecoding/Projects/blood-dictation
 Git: это НЕ git-репозиторий (ни в проекте, ни в /mnt/disk-e/vibecoding).
@@ -44,7 +44,7 @@ satella2-memory — не трогать. Вне каталога проекта 
 === Окружение ===
 - PATH="$HOME/.blood/bin:$PATH"; все команды из корня проекта.
 - Проверки: blood check; blood lint (exit 0, 7 принятых advice);
-  blood test (сейчас 51/51 passed); blood build -o blood_dictation.
+  blood test (сейчас 52/52 passed); blood build -o blood_dictation.
 - Сервисы: systemctl --user is-active blood-dictation blood-dictation-tray
   (оба active/enabled). Лог: journalctl --user -u blood-dictation.
 - Хоткей CTRL+SPACE в ~/.config/hypr/bindings.lua:96 → <binary> --toggle;
@@ -57,10 +57,16 @@ satella2-memory — не трогать. Вне каталога проекта 
   PCM 16 kHz s16le mono, кадры 3200 B (100 мс), SMART, languageCodes [].
 
 === Контекст (сжато; всё проверено живо 2026-12-27) ===
-Карточки 1–4 закрыты. Работают: резидентный демон, хоткей, маленький OSD
-внизу, иконка в трее с «Выйти из приложения» (останавливает оба сервиса),
-копирование в буфер и вставка в исходное окно, отсечение ответов-отказов
-модели при отсутствии голоса (live_is_assistant_refusal, регресс-тест).
+Карточки 1–4 закрыты; документация Карточки 5 заведена (README, ARCHITECTURE,
+OPERATIONS, INDEX, ADR, knowledge — см. INDEX.md). Работают: резидентный демон,
+хоткей, маленький OSD внизу (ленивый attach/tick, закрытие сразу на stop),
+иконка в трее с «Выйти из приложения» (retry регистрации у вотчера),
+копирование в буфер (в т.ч. без целевого окна через Sink.copy) и вставка в
+исходное окно, отсечение ответов-отказов и не-речи (live_is_assistant_refusal,
+live_is_non_speech), `wtype -M ctrl v -m ctrl`, reap зомби `waitpid(-1, WNOHANG)`.
+Скорость (2026-12-27): toggle_handle 11–13 мс, TLS 186–383 мс, hotkey→Ready
+~520–555 мс, stop→paste ~33 мс; P2 (неблокирующий handshake/предподключение)
+в docs/perf-plan.md.
 Отклонения от SPEC/PLAN: CTRL+SPACE вместо SUPER+SPACE; wl-copy --sensitive
 вместо --paste-once; трей — отдельный systemd-сервис на python-dbus;
 OSD внизу вместо полноэкранного TUI.

@@ -287,8 +287,21 @@ test "assistant refusal without voice is not transcribed or pasted" {
     // Final остаётся пустым, демон показывает «пустая расшифровка».
     assert live_is_assistant_refusal("I'm sorry, I can't help you with that.")
     assert live_is_assistant_refusal("I'm sorry, but I don't have any previous text to work with. Please provide the text you would like me to edit or continue.")
+    // Живой случай 2026-12-27: ассистентский ответ на шум/тишину.
+    assert live_is_assistant_refusal("I am ready to help. Please provide the text you would like me to edit, format, or process, along with your specific instructions.")
+    assert live_is_assistant_refusal("How can I help you today?")
+    assert live_is_assistant_refusal("Я готов помочь. Пришлите текст, который нужно обработать.")
     assert !live_is_assistant_refusal("I'm sorry, I'll be late today")
     assert !live_is_assistant_refusal("Привет, как дела?")
+    assert !live_is_assistant_refusal("Я готов помочь тебе с переездом в субботу")
+    // Не-речь: эмодзи/знаки без букв и цифр не вставляем.
+    assert live_is_non_speech("👁")
+    assert live_is_non_speech("👀")
+    assert live_is_non_speech("👁️")
+    assert live_is_non_speech("...")
+    assert !live_is_non_speech("глаз")
+    assert !live_is_non_speech("hello 42")
+    assert !live_is_non_speech("Привет!")
     provide { std.sys.Random.Fixed } {
         let t = LiveTranscriber.new("k", "SMART")
         test_reach_recording(mut t)?

@@ -200,11 +200,11 @@ pub fn ui_main(sock: str)
     let first: bool = true
     let quit: bool = false
 
-    // 5. Цикл: poll (50 мс) → recv → parse → троттл-рендер ≤10 Гц.
+    // 5. Цикл: poll (10 мс) → recv → parse → троттл-рендер ≤10 Гц.
     while !quit {
         let now: u64 = std.sys.Clock.now()
         let events: Vec<std.sys.PollEvent> = Vec.new<std.sys.PollEvent>()
-        let w: Option<u64> = try { Option.Some(std.sys.Poll.wait(mut poller, mut events, Option.Some(now + 50_000_000u64))?) } catch {
+        let w: Option<u64> = try { Option.Some(std.sys.Poll.wait(mut poller, mut events, Option.Some(now + 10_000_000u64))?) } catch {
             std.sys.IoError { .. } => Option.None
         }
         match w {

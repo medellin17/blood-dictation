@@ -1,0 +1,64 @@
+# Bugs: симптом → корень → фикс
+
+append-only; новые записи сверху. Дата, источник (`файл:строка`/journal/живой тест).
+
+## 2026-12-27 — демон зависает после первой сессии, systemd `deactivating`
+- Симптом: после сессии `--toggle` висят, CPU ~20%, `systemctl stop` не
+  завершает сервис (`stop-sigterm`), зомби `foot` копятся.
+- Корень: `daemon_reap_children` использовал `std.sys.wait_no_reap` — это
+  WNOWAIT (не пожинает), возвращал того же ребёнка бесконечно.
+- Фикс: цикл `std.sys.ProcSys.wait(-1, mut st, WNOHANG)` до `pid <= 0`.
+- Источник: `src/main.blood`, journal 2026-12-27 11:47.
+
+## 2026-12-27 — в окно вставляется ассистентский ответ / эмодзи «👁»
+- Симптом: в тишине/шуме вставляется «I am ready to help. Please provide the
+  text…» или `👁`/`👀`.
+- Корень: SMART voice-edit кладёт ответ модели в `inputTranscription`;
+  фильтр ловил только отказы.
+- Фикс: расширен `live_is_assistant_refusal`; добавлен `live_is_non_speech`
+  (текст без букв/цифр — эмодзи/знаки/пробелы — отбрасывается; VS16
+  U+FE00–FE0F не считается буквой).
+- Источник: `src/live.blood`, `src/live_tests.blood`.
+
+## 2026-12-27 — «пробел периодически не работает»
+- Симптом: после диктовки Space превращается в CTRL+SPACE (хоткей) и
+  «съедается», иногда запускается новая сессия.
+- Корень: `wtype -M ctrl v` без явного release; при сбое/гонке Ctrl остаётся
+  залипшим в Hyprland.
+- Фикс: `wtype -M ctrl v -m ctrl`; ручной сброс `wtype -m ctrl`.
+- Источник: `src/deliver.blood`.
+
+## 2026-12-27 — OSD «долго закрывается» / не показывает текст сразу
+- Симптом: после второго CTRL+SPACE окно висит до финала; текст/состояние
+  не появляются до первого interim.
+- Корень: TUI attach ждался синхронно; ошибки держали dwell 2 с; TUI получал
+  снапшот только при первом кадре от сервера.
+- Фикс: attach ленивый (`UiBridge.tick` из poll-цикла), `UiBridge.state`
+  обновляет снапшот, OSD закрывается сразу на stop/отмене (`UiBridge.close`),
+  poll TUI 10 мс.
+- Источник: `src/uibridge.blood`, `src/daemon.blood`, `src/main.blood`, `src/ui.blood`.
+
+## 2026-12-27 — иконки трея нет после входа
+- Симптом: `blood-tray: StatusNotifierWatcher не найден — иконка не появится`.
+- Корень: трей стартовал раньше Quickshell-вотчера и сдавался.
+- Фикс: retry каждые 2 с + перерегистрация по `NameOwnerChanged`.
+- Источник: `deploy/blood-tray.py`, journal 11:22:09.
+
+## 2026-12-27 — `mic_chunks=0`, WS 1007
+- Корень: pipewire-alsa capture остаётся PREPARED до первого чтения; poll-фд
+  молчит.
+- Фикс: `snd_pcm_start` в `PcmDevice.Alsa.open_capture`.
+
+## 2026-12-27 — буфер пуст, вставка не работает
+- Корень: `child.abort()` при `own_group: true` убивает форкнутый `wl-copy`,
+  держащий буфер; `wl-paste` без `-n` добавляет `\n`.
+- Фикс: `detach()` вместо `abort()`, `wl-paste -n -t text/plain`, retry до 800 мс.
+
+## 2026-12-27 — `focus_restored=false` в Hyprland 0.56 Lua
+- Корень: `hl.dsp.focus(...)` возвращает диспетчер, не исполняет.
+- Фикс: `hl.dispatch(hl.dsp.focus({window='address:...'}))`, повтор ≤300 мс;
+  сейчас сначала проверка activewindow, eval только при несовпадении.
+
+## 2026-12-27 — `--toggle` поднимает второй демон
+- Корень: `std.os.args()` без имени программы; режим читали из `args[1]`.
+- Фикс: `app_mode_of` читает `args[0]`.

@@ -702,6 +702,34 @@ Blood requires Clang 16+»). Причина: без компилятора `bloo
   `ГИПОТЕЗА`: особенность IME/фокуса foot); интермиттентное «блокирование
   пробела» при старте — `ГИПОТЕЗА`, статистически не воспроизведено.
 
+### 9.7 Обновление 2026-12-27 (оптимизация, фильтры, стабильность)
+
+- `UiBridge.spawn` асинхронный (без ожидания attach ≤500 мс); attach ленивый
+  через `tick` из poll-цикла; `state()` шлёт Snapshot при смене состояния;
+  OSD закрывается сразу на stop/отмене (`UiBridge.close`), не дожидаясь финала.
+  Источник: `src/uibridge.blood`, `src/daemon.blood`, `src/main.blood`; тест
+  `UiBridge.Foot: tick attaches before first interim...`.
+- Poll-цикл: `POLL_SLICE_MS=5`, `WS_PROBE_WAIT_NS=2` (было 25/30); замер
+  `docs/perf-baseline.md` §5 (toggle_handle 11–13 мс, est_tls 186–383 мс,
+  hotkey→Ready 520–555 мс, stop→paste 33–34 мс — ПОДТВЕРЖДЕНО journal).
+- `FocusGuard.restore`: сначала `activewindow`, `eval` только при несовпадении
+  фокуса; `clipboard_matches` — пауза 8 мс между попытками. Источник:
+  `src/focus.blood`, `src/deliver.blood`.
+- Текст всегда копируется в буфер (`Sink.copy` при отсутствии целевого окна);
+  `wtype -M ctrl v -m ctrl` — явный release модификатора (залипший Ctrl
+  превращал Space в CTRL+SPACE). Источник: `src/deliver.blood`.
+- Фильтры: `live_is_assistant_refusal` дополнен ассистентскими заготовками
+  («I am ready to help…», «please provide the text…»); `live_is_non_speech`
+  отбрасывает строки без букв/цифр (эмодзи `👁`/`👀`, знаки; VS16 не буква).
+  Источник: `src/live.blood`, `src/live_tests.blood` (52/52 passed).
+- Reap потомков: `waitpid(-1, WNOHANG)`; `wait_no_reap` — WNOWAIT, в цикле
+  давал busy-loop (ОПРОВЕРГНУТО). Источник: `src/main.blood`, journal 11:47.
+- Трей: retry каждые 2 с + `NameOwnerChanged` (вотчер поднимался позже трея).
+  Источник: `deploy/blood-tray.py`; `RegisteredStatusNotifierItems` содержит
+  `org.blood.Dictation/org/blood/Dictation`.
+- Сервер может закрыть сессию кодом `1011` (internal error Gemini) — наблюдено
+  2026-12-27 11:46:50; это не ошибка клиентского транспорта; демон → IDLE.
+
 ## 10. Источники
 
 - Blood: `anomalyco/blood` dev `ce7b7a9ae12bccac1397bf9c4e6d2bdb6b6eb5d8`

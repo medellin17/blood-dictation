@@ -280,23 +280,26 @@ priv fn daemon_idle_effects(mut d: Daemon, event: DaemonEvent)
     let cur: DaemonState = d.state
     let next: DaemonState = daemon_next(cur, event)
     if event is .Toggle {
-        // 1. Целевое окно — фиксируется до финализации (единый писатель — демон).
-        //    Отказ capture (нет Hyprland) — target None: вставка вслепую позже
-        //    не производится (PLAN line 78 guard).
-        let cap: Option<str> = FocusGuard.capture_target() ?? Option.None
-        d.target_addr = cap
-        // 2. TUI: spawn + attach ≤500 мс; false — деградация без TUI.
-        let _sp: bool = UiBridge.spawn(cur, "")
-        // 3. Микрофон — открыть до хендшейка (PLAN line 66).
+        // 1. Микрофон — ПЕРВЫМ: cap-буфер начинает копить пре-ролл до сети/TUI
+        //    (PLAN line 66); ничто синхронное не должно задерживать захват.
         let merr: Option<MicError> = try { MicSource.open(mut d.mic)?; Option.None } catch {
             err => Option.Some(err)
         }
         if merr is .Some {
             let .Some(me) = merr else { d.state = next; return () }
+            // TUI спавним, чтобы окно ошибки было кому показать (spawn без ожидания).
+            let _sp: bool = UiBridge.spawn(cur, "")
             UiBridge.error(daemon_error_message(daemon_mic_error_of(me)))
             d.state = .Idle
             return ()
         }
+        // 2. Целевое окно — фиксируется до финализации (единый писатель — демон).
+        //    Отказ capture (нет Hyprland) — target None: вставка вслепую позже
+        //    не производится (PLAN line 78 guard).
+        let cap: Option<str> = FocusGuard.capture_target() ?? Option.None
+        d.target_addr = cap
+        // 3. TUI: spawn без ожидания attach (attach лениво на первом кадре).
+        let _sp: bool = UiBridge.spawn(cur, "")
         // 4. Сессия: start строит upgrade-запрос (tx); сеть — poll-цикл.
         let lerr: Option<LiveError> = try { LiveTranscriber.start(mut d.live)?; Option.None } catch {
             err => Option.Some(err)
@@ -311,6 +314,7 @@ priv fn daemon_idle_effects(mut d: Daemon, event: DaemonEvent)
         }
         d.connect_deadline_ns = std.sys.Clock.now() + CONNECT_TIMEOUT_S * 1_000_000_000
         d.state = next
+        UiBridge.state(next)
         return ()
     }
     d.state = next
@@ -326,11 +330,14 @@ priv fn daemon_connecting_effects(mut d: Daemon, event: DaemonEvent)
     match event {
         .Ready => {
             d.state = next
+            UiBridge.state(next)
         },
         .Toggle => {
+            // Явная отмена пользователем — закрыть OSD сразу, без 2-секундного
+            // error-dwell (иначе окно «висит» на повторном CTRL+SPACE).
             let _cl: bool = daemon_close_mic(mut d)
             d.target_addr = Option.None
-            UiBridge.error(daemon_error_message(DaemonError.Cancelled))
+            UiBridge.close()
             d.state = .Idle
         },
         .ConnectTimeout => {
@@ -367,6 +374,10 @@ priv fn daemon_recording_effects(mut d: Daemon, event: DaemonEvent)
                 return ()
             }
             d.state = next
+            // OSD закрывается сразу по повторному хоткею: окно не должно
+            // висеть, пока сервер отдаёт финальный транскрипт (иначе
+            // «закрывается очень долго»). Финальная вставка идёт без TUI.
+            UiBridge.close()
         },
         .LimitReached => {
             // Автостоп (SPEC сценарий 4): те же эффекты, что toggle.
@@ -378,6 +389,7 @@ priv fn daemon_recording_effects(mut d: Daemon, event: DaemonEvent)
                 return ()
             }
             d.state = next
+            UiBridge.close()
         },
         .Interim(text) => {
             UiBridge.interim(text)
@@ -484,10 +496,13 @@ priv fn daemon_deliver_or_error(mut d: Daemon, text: str)
                 d.state = .Idle
                 return ()
             }
-            UiBridge.close()
+            // TUI уже закрыт при входе в FINALIZING (stop→мгновенное закрытие OSD).
             d.state = .Idle
         },
         .None => {
+            // Целевого окна нет — вслепую не вставляем, но текст всё равно
+            // копируем в буфер обмена, чтобы его можно было вставить вручную.
+            let _cp: bool = Sink.copy(text)
             UiBridge.error(daemon_error_message(DaemonError.FocusLost))
             d.state = .Idle
         },

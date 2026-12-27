@@ -193,9 +193,47 @@ def main() -> int:
     item = StatusNotifierItem(bus, ITEM_PATH)
     menu = Menu(bus, MENU_PATH)
 
-    registered = register_with_watcher(bus)
-    if not registered:
-        print("blood-tray: StatusNotifierWatcher не найден — иконка не появится", file=sys.stderr)
+    # Вотчер (Quickshell/waybar) может подняться позже нашего сервиса —
+    # тогда регистрация в main() падала молча и иконки не было вовсе.
+    # Поэтому: (1) периодический retry, пока не зарегистрируемся;
+    # (2) повторная регистрация, если вотчер перезапустился (NameOwnerChanged).
+    state = {"registered": False, "warned": False}
+
+    def try_register(reason: str = "") -> bool:
+        if register_with_watcher(bus):
+            if not state["registered"]:
+                print(f"blood-tray: registered with StatusNotifierWatcher ({reason or 'startup'})")
+            state["registered"] = True
+            return True
+        state["registered"] = False
+        if not state["warned"]:
+            print("blood-tray: StatusNotifierWatcher не найден — ждём появления (retry)", file=sys.stderr)
+            state["warned"] = True
+        return False
+
+    def retry_register() -> bool:
+        if state["registered"]:
+            return False  # таймер больше не нужен
+        return not try_register("retry")
+
+    def on_name_owner_changed(name, old_owner, new_owner):
+        if name in ("org.kde.StatusNotifierWatcher", "org.freedesktop.StatusNotifierWatcher"):
+            if new_owner:
+                def _register_once():
+                    try_register("watcher appeared")
+                    return False  # one-shot idle source
+
+                GLib.idle_add(_register_once)
+            else:
+                state["registered"] = False
+
+    bus.add_signal_receiver(
+        on_name_owner_changed,
+        signal_name="NameOwnerChanged",
+        dbus_interface="org.freedesktop.DBus",
+    )
+    if not try_register("startup"):
+        GLib.timeout_add_seconds(2, retry_register)
 
     loop = GLib.MainLoop()
     try:

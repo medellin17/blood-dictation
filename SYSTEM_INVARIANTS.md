@@ -1,0 +1,23 @@
+---
+confidence: high
+status: active
+last_verified: 2026-12-27
+---
+
+# SYSTEM_INVARIANTS — Blood dictation
+
+Только проверяемые табу. Нарушение = регрессия.
+
+| # | Правило | Почему | Проверка |
+|---|---|---|---|
+| 1 | Ключ `GEMINI_API_KEY` никогда не попадает в логи, ошибки, TUI; URL и ключ вырезаны едиными мапперами | Утечка секрета | `grep -R "key=" src/ deploy/` и тесты `daemon_error_message`/`map_error`; в журнале нет `key=` |
+| 2 | После `snd_pcm_open`/`set_params` обязательно `snd_pcm_start` до poll | PipeWire-alsa capture остаётся PREPARED, poll-фд молчит → `mic_chunks=0` | `blood test`; живой прогон: `mic_chunks>0` |
+| 3 | `wl-copy` не убивать `abort()` после спавна: только `detach()` (без `kill(-pgid)`) | Форкнутый потомок держит буфер; abort чистит буфер → пустая вставка | `deliver clipboard_owned=true`; `wl-paste -n -t text/plain` содержит текст |
+| 4 | Не вставлять пустой финал, ответы-отказы ассистента и не-речь (только эмодзи/знаки без букв/цифр) | В окно попадает мусор вместо диктовки | `blood test` (фильтры `live_is_assistant_refusal`, `live_is_non_speech`, `EmptyTranscript`) |
+| 5 | `FocusGuard.restore` подтверждает `activewindow.address == target`; слепая вставка при отсутствии цели запрещена (только `Sink.copy`) | Текст уходит не в то окно / теряется | тесты FocusLost; `deliver focus_restored=true`; `wl-paste` после FocusLost |
+| 6 | Ожидание завершившихся потомков — только реальный reap `waitpid(-1, ..., WNOHANG)`; `wait_no_reap` (WNOWAIT) в цикле запрещён | WNOWAIT не пожинает → бесконечный busy-loop вешает демон | `blood test`; после сессии нет растущих зомби `foot`, сервис отвечает на toggle |
+| 7 | После теста с null sink default source возвращён на `alsa_input.usb-C-Media_Electronics_Inc._USB_Audio_Device-00.mono-fallback` | Ломается звук пользователя | `pactl get-default-source` |
+| 8 | `SPEC.md` и `PLAN.md` не редактируются без явной команды пользователя | Рабочий контракт задачи | `git diff -- SPEC.md PLAN.md` пуст |
+
+Таргетные файлы: `src/$1`; при изменении инварианта обновить эту таблицу и
+`docs/wire-contract.md` (факт с источником).

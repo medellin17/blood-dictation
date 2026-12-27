@@ -58,7 +58,17 @@ layer FocusGuard.Hyprland: FocusGuard needs { std.sys.Process, std.sys.Clock } {
         // вызов eval иногда не переносит фокус (живой тест: intermittently
         // focus_restored=false при целевом окне, существующем на экране).
         let deadline: u64 = std.sys.Clock.now() + FOCUS_CONFIRM_MS * 1_000_000
+        // Сначала проверяем, не на целевом ли окне фокус (TUI — no_focus, поэтому
+        // обычно да): тогда не тратим ни одного eval-подпроцесса. Раньше каждая
+        // итерация спавнила 2 hyprctl (eval + activewindow) даже при готовом фокусе.
+        // Подтверждение: activewindow.address == addr, poll ≤FOCUS_CONFIRM_MS.
         loop {
+            let cur: Option<str> = hypr_active_address()
+            if cur is .Some {
+                let .Some(c) = cur else { continue }
+                if c == addr { return true }
+            }
+            if std.sys.Clock.now() >= deadline { return false }
             let focus: std.sys.Command = std.sys.command("hyprctl")
             std.sys.arg(mut focus, "eval")
             std.sys.arg(mut focus, script)
@@ -67,12 +77,6 @@ layer FocusGuard.Hyprland: FocusGuard needs { std.sys.Process, std.sys.Clock } {
                 std.sys.IoError { .. } => false,
                 std.sys.Nonzero { .. } => false,
             }
-            let cur: Option<str> = hypr_active_address()
-            if cur is .Some {
-                let .Some(c) = cur else { continue }
-                if c == addr { return true }
-            }
-            if std.sys.Clock.now() >= deadline { return false }
         }
     }
 }
