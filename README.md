@@ -44,3 +44,7 @@ blood check && blood lint && blood test && blood build -o blood_dictation
 
 Карта — [INDEX.md](INDEX.md). Архитектура — [ARCHITECTURE.md](ARCHITECTURE.md),
 правила и команды — [AGENTS.md](AGENTS.md).
+
+## Лицензия
+
+MIT — см. [LICENSE](LICENSE).
