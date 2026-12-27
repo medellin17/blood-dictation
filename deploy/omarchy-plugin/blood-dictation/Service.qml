@@ -62,6 +62,18 @@ Item {
   readonly property color colUrgent: Commons.Color.urgent
   readonly property color colHair: Util.alpha(Commons.Color.foreground, 0.12)
   readonly property string timerText: Math.floor(root.elapsed / 60) + ":" + ("0" + (root.elapsed % 60)).slice(-2)
+  // Хвост длинного транскрипта: OSD показывает последние ~110 символов
+  // (последнюю фразу), а не начало — текст не «застывает» на лимите строк.
+  function tailText() {
+    var t = root.text.trim()
+    var limit = 110
+    if (t.length > limit) {
+      t = t.slice(t.length - limit)
+      var cut = t.indexOf(" ")
+      if (cut > 0 && cut < 18) t = t.slice(cut + 1)
+    }
+    return t
+  }
 
   function focusedScreen() {
     var monitor = Hyprland.focusedMonitor
@@ -304,26 +316,23 @@ Item {
       border.color: Commons.Color.popups.border
       clip: true
 
-      // Text panel (interim / document / error).
+      // Text panel (interim / document / error): последний хвост фразы,
+      // чтобы растущий транскрипт всегда показывал свежие слова.
       Text {
         id: liveText
         visible: root.openPanel
         x: 14
         y: root.isError ? 12 : 10
         width: root.cardWidth - 28
-        height: root.textHeight - (root.isError ? 24 : 10)
         textFormat: Text.PlainText
         text: root.isError
           ? ("Ошибка: " + root.errorText)
-          : (root.text.trim() + (root.recording && root.caretOn ? "▍" : ""))
+          : (root.tailText() + (root.recording && root.caretOn ? "▍" : ""))
         font.family: Style.font.family
         font.pixelSize: root.isError ? Style.font.title : Math.round(Style.font.body * 1.25)
         font.italic: !root.isError
         color: root.isError ? root.colUrgent : root.colText
         wrapMode: Text.Wrap
-        maximumLineCount: 4
-        elide: Text.ElideLeft
-        verticalAlignment: Text.AlignBottom
       }
 
       // Base row: dot/spinner | wave or working label | timer + cancel.
