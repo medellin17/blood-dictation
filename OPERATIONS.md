@@ -17,9 +17,8 @@ blood check && blood lint && blood test && blood build -o blood_dictation
 Ожидаемо: `check` ок, `lint` exit 0 (7 принятых advice), `test` 58/58 passed,
 `build` создаёт `blood_dictation` (исключён в `.gitignore`). Blood — `v0.0.25`
 (пин `toolchain: "0.0.25"` в `package.blood`; глобальный `~/.blood/default`
-остаётся `v0.0.23`, из-за пределов проекта `blood --version` показывает
-`0.0.23`), зависимости `http`, `tui`, `audio` из `package.lock` на теге
-`v0.0.25`.
+тоже `v0.0.25`, тулчейн `0.0.23` удалён), зависимости `http`, `tui`, `audio`
+из `package.lock` на теге `v0.0.25`.
 
 ## Установка/обновление сервисов
 

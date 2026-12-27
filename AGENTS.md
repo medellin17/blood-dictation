@@ -12,9 +12,9 @@
 ## Стек и команды
 
 Blood `v0.0.25` (пин `toolchain: "0.0.25"` в `package.blood`; глобальный
-`~/.blood/default` остаётся `v0.0.23`), `export PATH="$HOME/.blood/bin:$PATH"`,
-все команды из корня проекта. Зависимости: `http`, `tui`, `audio`;
-временные файлы — `/tmp/opencode`.
+`~/.blood/default` также `v0.0.25`, тулчейн `0.0.23` удалён),
+`export PATH="$HOME/.blood/bin:$PATH"`, все команды из корня проекта.
+Зависимости: `http`, `tui`, `audio`; временные файлы — `/tmp/opencode`.
 Git-репозиторий (ветка `master`); `blood_dictation` и `*.env` исключены в `.gitignore`.
 Commit/push — только по явной команде пользователя.
 

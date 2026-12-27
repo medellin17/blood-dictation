@@ -33,7 +33,8 @@ satella2-memory — не трогать. Вне каталога проекта 
   «key=» в логах запрещена.
 - Зависимости только http, tui, audio (package.blood/package.lock,
   Blood v0.0.25; пин `toolchain: "0.0.25"` в package.blood, глобальный
-  ~/.blood/default остаётся v0.0.23). Временные файлы — только /tmp/opencode.
+  ~/.blood/default тоже v0.0.25, тулчейн 0.0.23 удалён). Временные файлы —
+  только /tmp/opencode.
 - Статусы утверждений: ПОДТВЕРЖДЕНО / ГИПОТЕЗА / ОПРОВЕРГНУТО.
   Каждый факт в docs/wire-contract.md сопровождать источником.
 - commit/push/force-push/удаление кода или доков — только по явной команде

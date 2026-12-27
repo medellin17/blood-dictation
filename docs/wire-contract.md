@@ -4,7 +4,8 @@
 > Проект мигрирован на Blood `v0.0.25` (`blood 0.0.25 (store vintage #e480e909)`),
 > зависимости запинены в `package.lock` на тег `v0.0.25`
 > (commit `427981f4d5a53da52eaa1f70b75170bd23c2de46`); глобальный
-> `~/.blood/default` остаётся `v0.0.23`. Сигнатуры Blood в §6 сняты
+> `~/.blood/default` переключён на `v0.0.25`, тулчейн `v0.0.23` удалён.
+> Сигнатуры Blood в §6 сняты
 > `blood map --sig` по v0.0.23-стору и сверены с исходниками (при миграции
 > на v0.0.25 код не менялся, API использованных вызовов совместим —
 > `check`/`lint`/`test`/`build` зелёные); все поля протокола — по
@@ -770,9 +771,10 @@ Blood requires Clang 16+»). Причина: без компилятора `bloo
 Все факты — `ПОДТВЕРЖДЕНО` на ветке `upgrade-blood-0.0.25`:
 
 - `blood toolchain install 0.0.25` установил тулчейн в
-  `~/.blood/toolchains/v0.0.25/blood`; `~/.blood/default` не менялся
-  (`readlink -f` → `~/.blood/toolchains/v0.0.23`), вне проекта
-  `blood --version` → `0.0.23`.
+  `~/.blood/toolchains/v0.0.25/blood`; на момент миграции `~/.blood/default`
+  не менялся (`readlink -f` → `~/.blood/toolchains/v0.0.23`), вне проекта
+  `blood --version` → `0.0.23`. После приёмки: ветка влита в `master`,
+  `blood toolchain default 0.0.25`, тулчейн `0.0.23` удалён.
 - Пин проекта: `toolchain: "0.0.25"` в `package.blood` (`blood toolchain use
   0.0.25`); в корне проекта `blood --version` → `0.0.25`.
 - `blood pkg update`: обновлены 12 записей `package.lock`, у `http`, `tui`,
@@ -802,7 +804,7 @@ Blood requires Clang 16+»). Причина: без компилятора `bloo
 - Blood: `anomalyco/blood` dev `ce7b7a9ae12bccac1397bf9c4e6d2bdb6b6eb5d8`
   (sparse-клон `/tmp/opencode/blood-src`), теги `v0.0.23@f3fc22cb` и
   `v0.0.25@427981f4` в `package.lock`; `blood map --sig` v0.0.23-стора;
-  `~/.blood/toolchains/v0.0.23/share/skill/SKILL.md`;
+  `~/.blood/toolchains/v0.0.25/share/skill/SKILL.md`;
   `docs/guide/ffi.md`, `pkg/http/README.md`, `pkg/http/client/ws_client.blood`,
   `pkg/http/websocket.blood`, `pkg/http/h1/socket.blood`, `pkg/http/tls_service.blood`,
   `pkg/tls/io/stream.blood`, `pkg/tls/io/wire.blood`, `pkg/tls/types.blood`,
