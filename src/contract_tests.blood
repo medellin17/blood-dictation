@@ -1,0 +1,66 @@
+/// Карточка 1: smoke-тесты контракта без сети.
+/// 1) сборка кадра setup и его поля по Live API reference;
+/// 2) офлайн-провязка sans-I/O http.WsClient: extra_headers с x-goog-api-key
+///    уходят в upgrade-запрос, синтетический 101-ответ выводит клиент в Open,
+///    и setup-кадр собирается в переиспользуемый scratch-буфер.
+namespace blood_dictation
+
+/// RFC 6455 §1.3 sample nonce ("the sample nonce") — детерминированный,
+/// как в pkg/http/ws_client_tests.blood; на живом соединении нужен RNG.
+priv const TEST_NONCE: [u8; 16] = [
+    116u8, 104u8, 101u8, 32u8, 115u8, 97u8, 109u8, 112u8,
+    108u8, 101u8, 32u8, 110u8, 111u8, 110u8, 99u8, 101u8,
+]
+priv const TEST_KEY: str = "dGhlIHNhbXBsZSBub25jZQ=="
+priv const TEST_ACCEPT: str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+priv const TEST_MASK: [u8; 4] = [0x37u8, 0xfau8, 0x21u8, 0x3du8]
+
+test "setup frame carries the fixed Live contract fields" {
+    let frame: str = setup_frame_json("SMART")
+    let root: std.json.Cursor = std.json.Cursor.new(frame)
+    let setup: std.json.Cursor = root.field("setup")?
+    assert setup.field("model")?.as_str()? == MODEL_TRANSCRIBE
+    let modalities: std.json.Cursor = setup.field("generationConfig")?.field("responseModalities")?
+    assert modalities.kind()? is .Array
+    assert modalities.index(0)?.as_str()? == "TEXT"
+    let transcription: std.json.Cursor = setup.field("inputAudioTranscription")?
+    assert transcription.field("mode")?.as_str()? == "SMART"
+    let codes: std.json.Cursor = transcription.field("languageCodes")?
+    assert codes.kind()? is .Array
+    assert codes.raw()?.len() == 2
+    let aad: std.json.Cursor = setup.field("realtimeInputConfig")?.field("automaticActivityDetection")?
+    assert aad.field("disabled")?.as_bool()? == true
+    let verbatim: str = setup_frame_json("VERBATIM")
+    assert verbatim.contains("\"mode\":\"VERBATIM\"")
+}
+
+test "WsClient handshake carries x-goog-api-key and reaches Open offline" {
+    let headers: [(str, str)] = [(API_KEY_HEADER, "test-key")]
+    let client: http.WsClient = http.WsClient.connect(WS_HOST, WS_TARGET, TEST_NONCE, headers, Option.None, http.WsClientConfig {})?
+    assert client.phase() is http.WsPhase.Handshaking
+    let req: str = std.text.from_utf8_slice(client.tx_view())?
+    assert req.contains("GET /ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent HTTP/1.1")
+    assert req.contains("Host: generativelanguage.googleapis.com")
+    assert req.contains("Upgrade: websocket")
+    assert req.contains("Sec-WebSocket-Version: 13")
+    assert req.contains("x-goog-api-key: test-key")
+    let key: str = std.enc.base64_str(TEST_NONCE, std.enc.Base64.Standard)
+    assert key == TEST_KEY
+    assert req.contains("Sec-WebSocket-Key: $key")
+    client.consume_tx(client.tx_view().len())
+    let accept: str = http.websocket_accept_key(key)
+    assert accept == TEST_ACCEPT
+    let reply: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+    let events: Vec<http.WsEvent> = []
+    client.receive(reply, mut events)?
+    assert events.len() == 1
+    assert events[0] is http.WsEvent.Opened { protocol: Option.None }
+    assert client.phase() is http.WsPhase.Open
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    client.send_text_into(setup_frame_json("SMART"), TEST_MASK, mut scratch)?
+    let head: [u8] = scratch.view_of()
+    assert head.len() > 2
+    assert (head[0] & 0x0fu8) == 1u8
+    assert (head[1] & 0x80u8) != 0u8
+    assert client.phase() is http.WsPhase.Open
+}

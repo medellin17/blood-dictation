@@ -1,0 +1,495 @@
+/// Карточка 4: ядро демона — состояния, события, чистая таблица переходов
+/// (PLAN `## Architecture`, строки 64-79) и typed-ошибки демона. Таблица —
+/// чистая функция (эффекты — на краю, в `Daemon.handle`); guard «нет ключа»
+/// в `Idle` обрабатывает `handle`, здесь таблица предполагает наличие ключа.
+/// Ни одна ошибка не несёт URL или ключ (SPEC §4, §8).
+namespace blood_dictation
+
+/// Таймауты и лимиты демона (PLAN `## Architecture`, строки 95-101; SPEC §6).
+/// Таймауты сессии (FINALIZE/KEEPALIVE/INACTIVITY/SESSION_PCM_BYTES) — в
+/// contract.blood и live.blood; здесь — только демоновые.
+pub const CONNECT_TIMEOUT_S: u64 = 10
+/// Ожидание attach TUI при spawn (PLAN seam 3: «attach неблокирующий ≤500 мс»).
+pub const ATTACH_TIMEOUT_MS: u64 = 500
+/// Dwell ошибки в TUI перед Close (PLAN seam 3: «dwell ≥2 с»).
+pub const TUI_ERROR_DWELL_MS: u64 = 2000
+/// Суммарный таймаут доставки (PLAN seam 5: «≤2 с»).
+pub const DELIVER_TIMEOUT_MS: u64 = 2000
+/// Подтверждение фокуса (PLAN seam 4: «≤300 мс»).
+pub const FOCUS_CONFIRM_MS: u64 = 300
+/// Троттл перерисовки TUI (PLAN seam 3: «не чаще 10 Гц»).
+pub const TUI_MAX_REDRAW_HZ: u64 = 10
+
+/// Состояния демона (SPEC §4, §7; PLAN таблица переходов). Единственный
+/// писатель — демон; клиент `--toggle` stateless.
+@derive(std.Eq, std.Show, Copy)
+pub enum DaemonState {
+    Idle,
+    Connecting,
+    Recording,
+    Finalizing,
+}
+
+/// Typed-ошибки демона. Ни одна не несёт URL или ключ; `daemon_error_message`
+/// рендерит их безопасно по построению (SPEC §4, §8).
+@derive(std.Eq, std.Show, Copy)
+pub enum DaemonError {
+    /// Toggle без GEMINI_API_KEY (SPEC сценарий 2): микрофон не открывается.
+    MissingApiKey,
+    /// Микрофон недоступен (SPEC сценарий 3).
+    NoDevice,
+    /// Отказ PCM-устройства.
+    PcmError,
+    /// Стойкий xrun микрофона.
+    Underrun,
+    /// Отказ WS/транспорта (LiveError.Transport).
+    Transport,
+    /// Невалидный JSON сервера.
+    MalformedServer,
+    /// Обрыв WS без close-кадра.
+    Disconnected,
+    /// Пир прислал close-кадр.
+    Closed { code: u16 },
+    /// Дедлайн финализации прошёл.
+    FinalizeTimeout,
+    /// Финал пустой — не вставляем (SPEC §4, guard «не вставлять пустой текст»).
+    EmptyTranscript,
+    /// Ошибка доставки (wl-copy/wtype/фокус).
+    DeliverError,
+    /// Целевое окно пропало или фокус не подтверждён.
+    FocusLost,
+    /// Операция не допустима в текущей фазе.
+    InvalidPhase,
+    /// Пользователь отменил подключение (toggle в CONNECTING).
+    Cancelled,
+    /// Таймаут CONNECTING (10 с).
+    ConnectTimeout,
+}
+
+/// События демона (PLAN таблица переходов, колонка «Событие»). Ошибки
+/// микрофона и WS маппятся в `DaemonError` и приходят как `Failed`.
+@derive(std.Eq, std.Show)
+pub enum DaemonEvent {
+    /// Хоткей (`--toggle` пишет 1 байт в сокет).
+    Toggle,
+    /// Кусок PCM готов (микрофон readable).
+    PcmChunk,
+    /// BidiGenerateContentSetupComplete.
+    Ready,
+    /// Предпросмотр (interimInputTranscription).
+    Interim(str),
+    /// Текст сессии (inputTranscription; SMART замещает).
+    Document(str),
+    /// Финальный текст (turnComplete/generationComplete).
+    Final(str),
+    /// Typed-ошибка (микрофон или WS).
+    Failed(DaemonError),
+    /// Таймаут CONNECTING (10 с).
+    ConnectTimeout,
+    /// Таймаут финализации (45 с).
+    FinalizeTimeout,
+    /// Достигнут потолок отправленных байт (автостоп, SPEC сценарий 4).
+    LimitReached,
+    /// Пауза PCM: keepalive-кадр тишины.
+    KeepaliveTimer,
+}
+
+/// Чистая таблица переходов (PLAN строки 64-79). предполагает guard «ключ есть»
+/// для `Idle + Toggle` (его применяет `Daemon.handle`); остальные guard'ы
+/// меняют эффекты, не состояние. Exhaustive по всем состояниям и событиям.
+pub fn daemon_next(state: DaemonState, event: DaemonEvent) -> DaemonState {
+    match state {
+        .Idle => match event {
+            // Toggle → CONNECTING (guard ключа и no_device — в handle).
+            .Toggle => .Connecting,
+            _ => .Idle,
+        },
+        .Connecting => match event {
+            // Ready (setupComplete) → RECORDING.
+            .Ready => .Recording,
+            // Toggle / ошибка / таймаут → IDLE (закрыть WS/ALSA, error+dwell).
+            .Toggle => .Idle,
+            .Failed(_) => .Idle,
+            .ConnectTimeout => .Idle,
+            // PcmChunk — пре-ролл, состояние не меняется.
+            _ => .Connecting,
+        },
+        .Recording => match event {
+            // Toggle или потолок байт → FINALIZING (activityEnd, finish, close ALSA).
+            .Toggle => .Finalizing,
+            .LimitReached => .Finalizing,
+            // Ошибка (микрофон/WS) → IDLE, не вставлять.
+            .Failed(_) => .Idle,
+            // PcmChunk / KeepaliveTimer / Interim / Document — остаёмся.
+            _ => .Recording,
+        },
+        .Finalizing => match event {
+            // Финал или таймаут → IDLE (эффект: вставка либо empty-ошибка — в handle).
+            .Final(_) => .Idle,
+            .FinalizeTimeout => .Idle,
+            // Ошибка → IDLE, текст не вставляется.
+            .Failed(_) => .Idle,
+            // Повторный Toggle — остаёмся в FINALIZING (ответ байтом FINALIZING,
+            // новой сессии нет; SPEC §4,PLAN строка 76).
+            _ => .Finalizing,
+        },
+    }
+}
+
+/// Маппер LiveError → DaemonError (единый маппер SPEC §4: без URL и ключа).
+pub fn daemon_error_of(err: LiveError) -> DaemonError {
+    match err {
+        .NoKey => .MissingApiKey,
+        .Transport => .Transport,
+        .MalformedServer => .MalformedServer,
+        .Disconnected => .Disconnected,
+        .Closed { code } => .Closed { code },
+        .FinalizeTimeout => .FinalizeTimeout,
+        .InvalidPhase => .InvalidPhase,
+    }
+}
+
+/// Маппер MicError → DaemonError.
+pub fn daemon_mic_error_of(err: MicError) -> DaemonError {
+    match err {
+        .NoDevice => .NoDevice,
+        .PcmError => .PcmError,
+        .Underrun => .Underrun,
+    }
+}
+
+/// Единый рендерер ошибок демона: ни URL, ни значение ключа (SPEC §8).
+pub fn daemon_error_message(err: DaemonError) -> str {
+    match err {
+        .MissingApiKey => "GEMINI_API_KEY не задан",
+        .NoDevice => "микрофон недоступен",
+        .PcmError => "ошибка звука (PCM)",
+        .Underrun => "микрофон: переполнение буфера",
+        .Transport => "ошибка транспорта (WebSocket)",
+        .MalformedServer => "некорректное сообщение сервера",
+        .Disconnected => "WebSocket отключился",
+        .Closed { code } => "WebSocket закрыт кодом ${code}",
+        .FinalizeTimeout => "таймаут финализации",
+        .EmptyTranscript => "пустая расшифровка",
+        .DeliverError => "ошибка доставки текста",
+        .FocusLost => "целевое окно недоступно",
+        .InvalidPhase => "недопустимая фаза демона",
+        .Cancelled => "диктовка отменена",
+        .ConnectTimeout => "таймаут подключения",
+    }
+}
+
+/// Байт toggle-клиента в основной сокет (SPEC §7: 1 байт toggle → 1 байт
+/// состояния). Клиент stateless: пишет байт, читает ответ, выходит.
+pub const TOGGLE_BYTE: u8 = 0x01
+
+/// Байт состояния для протокола сокета и снапшота TUI: IDLE=0,
+/// CONNECTING=1, RECORDING=2, FINALIZING=3 (SPEC §4, §7).
+pub fn daemon_state_byte(s: DaemonState) -> u8 {
+    match s {
+        .Idle => 0u8,
+        .Connecting => 1u8,
+        .Recording => 2u8,
+        .Finalizing => 3u8,
+    }
+}
+
+/// Демон — единственный писатель состояния (PLAN «Состояние и инварианты»).
+/// Владеет сессией, микрофоном, зафиксированным целевым окном, ключом
+/// (только факт наличия — значение не логируется) и инъектируемым лимитом
+/// автостопа (PLAN «инъектируемый лимит в тесте»).
+pub struct Daemon {
+    priv state: DaemonState,
+    priv live: LiveTranscriber,
+    priv mic: MicSource,
+    /// Адрес целевого окна, захваченный в момент toggle (PLAN line 66).
+    priv target_addr: Option<str>,
+    priv has_key: bool,
+    /// Потолок отправленных байт PCM; по умолчанию SESSION_PCM_BYTES,
+    /// в тестах — инъектируемый (SPEC §8: автостоп на инъектируемом лимите).
+    priv autostop_limit: u64,
+    /// Дедлайн CONNECTING (монотонные ns демона); 0 — нет.
+    priv connect_deadline_ns: u64,
+}
+
+/// Новый демон в IDLE. `autostop_limit` — инъектируемый потолок байт.
+pub fn daemon_new(key: str, mode: str, autostop_limit: u64) -> Daemon {
+    Daemon {
+        state: .Idle,
+        live: LiveTranscriber.new(key, mode),
+        mic: MicSource.new(MIC_DEVICE_NAME, SAMPLE_RATE_HZ.to_u32(), 1),
+        target_addr: Option.None,
+        has_key: key.len() > 0,
+        autostop_limit,
+        connect_deadline_ns: 0,
+    }
+}
+
+/// Текущее состояние (читает poll-цикл и тесты).
+pub fn daemon_state(d: Daemon) -> DaemonState { d.state }
+
+/// Фаза Live-сессии (диагностика и тесты).
+pub fn daemon_phase(d: Daemon) -> LivePhase { LiveTranscriber.current_phase(d.live) }
+
+/// Зафиксированный адрес целевого окна.
+pub fn daemon_target(d: Daemon) -> Option<str> {
+    match d.target_addr {
+        .Some(addr) => Option.Some(addr.clone()),
+        .None => Option.None,
+    }
+}
+
+/// Дедлайн CONNECTING (монотонные ns); poll-цикл шлёт ConnectTimeout после него.
+pub fn daemon_connect_deadline(d: Daemon) -> u64 { d.connect_deadline_ns }
+
+/// Автостоп: в RECORDING и отправлено байт ≥ инъектируемого лимита
+/// (PLAN строки 97-99: лимит по отправленным байтам, не по wall-clock).
+pub fn daemon_autostop_hit(d: Daemon) -> bool {
+    d.state is .Recording && LiveTranscriber.sent_bytes(d.live) >= d.autostop_limit
+}
+
+/// Обработчик эффектов демона (PLAN таблица переходов, колонки Effect/Guard):
+/// переходы — через `daemon_next`, эффекты — через seam'ы (UiBridge,
+/// FocusGuard, Sink, PcmDevice). Total: любой отказ уходит в typed-оркестрацию
+/// ошибки (TUI error + dwell + Close), демон не падает (SPEC §8: «демон жив»,
+/// «принимает следующий toggle»).
+pub fn daemon_handle(mut d: Daemon, event: DaemonEvent)
+    needs { UiBridge, FocusGuard, Sink, PcmDevice, std.sys.Random, std.sys.Clock } {
+    let cur: DaemonState = d.state
+    // Guard «нет ключа» (SPEC сценарий 2): Idle+Toggle без ключа — микрофон
+    // не открывается; spawn + attach → error(missing_api_key) → dwell → Close.
+    if cur is .Idle && event is .Toggle && !d.has_key {
+        let _sp: bool = UiBridge.spawn(cur, "")
+        UiBridge.error(daemon_error_message(DaemonError.MissingApiKey))
+        d.state = .Idle
+        return ()
+    }
+    match cur {
+        .Idle => daemon_idle_effects(mut d, event),
+        .Connecting => daemon_connecting_effects(mut d, event),
+        .Recording => daemon_recording_effects(mut d, event),
+        .Finalizing => daemon_finalizing_effects(mut d, event),
+    }
+}
+
+/// IDLE: toggle с ключа — захват целевого окна, spawn TUI, открытие микрофона
+/// (до хендшейка, чтобы не терять первые слова), запуск сессии (upgrade-запрос
+/// в tx — poll-цикл пишет его в транспорт). Прочие события — no-op.
+priv fn daemon_idle_effects(mut d: Daemon, event: DaemonEvent)
+    needs { UiBridge, FocusGuard, PcmDevice, std.sys.Random, std.sys.Clock } {
+    let cur: DaemonState = d.state
+    let next: DaemonState = daemon_next(cur, event)
+    if event is .Toggle {
+        // 1. Целевое окно — фиксируется до финализации (единый писатель — демон).
+        //    Отказ capture (нет Hyprland) — target None: вставка вслепую позже
+        //    не производится (PLAN line 78 guard).
+        let cap: Option<str> = FocusGuard.capture_target() ?? Option.None
+        d.target_addr = cap
+        // 2. TUI: spawn + attach ≤500 мс; false — деградация без TUI.
+        let _sp: bool = UiBridge.spawn(cur, "")
+        // 3. Микрофон — открыть до хендшейка (PLAN line 66).
+        let merr: Option<MicError> = try { MicSource.open(mut d.mic)?; Option.None } catch {
+            err => Option.Some(err)
+        }
+        if merr is .Some {
+            let .Some(me) = merr else { d.state = next; return () }
+            UiBridge.error(daemon_error_message(daemon_mic_error_of(me)))
+            d.state = .Idle
+            return ()
+        }
+        // 4. Сессия: start строит upgrade-запрос (tx); сеть — poll-цикл.
+        let lerr: Option<LiveError> = try { LiveTranscriber.start(mut d.live)?; Option.None } catch {
+            err => Option.Some(err)
+        }
+        if lerr is .Some {
+            let .Some(le) = lerr else { d.state = next; return () }
+            let _cl: bool = daemon_close_mic(mut d)
+            d.target_addr = Option.None
+            UiBridge.error(daemon_error_message(daemon_error_of(le)))
+            d.state = .Idle
+            return ()
+        }
+        d.connect_deadline_ns = std.sys.Clock.now() + CONNECT_TIMEOUT_S * 1_000_000_000
+        d.state = next
+        return ()
+    }
+    d.state = next
+}
+
+/// CONNECTING: Ready → RECORDING (activityStart и выливка пре-ролла уже
+/// выполнены внутри LiveTranscriber перед выдачей Ready). Toggle / ошибка /
+/// таймаут → IDLE: закрыть ALSA, error + dwell + Close (PLAN line 70).
+priv fn daemon_connecting_effects(mut d: Daemon, event: DaemonEvent)
+    needs { UiBridge, PcmDevice } {
+    let cur: DaemonState = d.state
+    let next: DaemonState = daemon_next(cur, event)
+    match event {
+        .Ready => {
+            d.state = next
+        },
+        .Toggle => {
+            let _cl: bool = daemon_close_mic(mut d)
+            d.target_addr = Option.None
+            UiBridge.error(daemon_error_message(DaemonError.Cancelled))
+            d.state = .Idle
+        },
+        .ConnectTimeout => {
+            let _cl: bool = daemon_close_mic(mut d)
+            d.target_addr = Option.None
+            UiBridge.error(daemon_error_message(DaemonError.ConnectTimeout))
+            d.state = .Idle
+        },
+        .Failed(e) => {
+            let _cl: bool = daemon_close_mic(mut d)
+            d.target_addr = Option.None
+            UiBridge.error(daemon_error_message(e))
+            d.state = .Idle
+        },
+        // PcmChunk — пре-ролл в очереди (enqueue делает poll-цикл через push_pcm).
+        _ => { d.state = next },
+    }
+}
+
+/// RECORDING: toggle/limit → FINALIZING (неблокирующий request_finish +
+/// закрыть ALSA); Interim/Document →UiBridge; keepalive — кадр тишины;
+/// ошибка → IDLE без вставки (PLAN lines 71-75).
+priv fn daemon_recording_effects(mut d: Daemon, event: DaemonEvent)
+    needs { UiBridge, PcmDevice, std.sys.Random, std.sys.Clock } {
+    let cur: DaemonState = d.state
+    let next: DaemonState = daemon_next(cur, event)
+    match event {
+        .Toggle => {
+            let lerr: Option<LiveError> = daemon_begin_finalize(mut d)
+            if lerr is .Some {
+                let .Some(le) = lerr else { d.state = next; return () }
+                UiBridge.error(daemon_error_message(daemon_error_of(le)))
+                d.state = .Idle
+                return ()
+            }
+            d.state = next
+        },
+        .LimitReached => {
+            // Автостоп (SPEC сценарий 4): те же эффекты, что toggle.
+            let lerr: Option<LiveError> = daemon_begin_finalize(mut d)
+            if lerr is .Some {
+                let .Some(le) = lerr else { d.state = next; return () }
+                UiBridge.error(daemon_error_message(daemon_error_of(le)))
+                d.state = .Idle
+                return ()
+            }
+            d.state = next
+        },
+        .Interim(text) => {
+            UiBridge.interim(text)
+            d.state = next
+        },
+        .Document(text) => {
+            UiBridge.document(text)
+            d.state = next
+        },
+        .KeepaliveTimer => {
+            let lerr: Option<LiveError> = try { LiveTranscriber.push_keepalive(mut d.live)?; Option.None } catch {
+                err => Option.Some(err)
+            }
+            if lerr is .Some {
+                let .Some(le) = lerr else { d.state = next; return () }
+                let _cl: bool = daemon_close_mic(mut d)
+                d.target_addr = Option.None
+                UiBridge.error(daemon_error_message(daemon_error_of(le)))
+                d.state = .Idle
+                return ()
+            }
+            d.state = next
+        },
+        .Failed(e) => {
+            let _cl: bool = daemon_close_mic(mut d)
+            d.target_addr = Option.None
+            UiBridge.error(daemon_error_message(e))
+            d.state = .Idle
+        },
+        // PcmChunk — enqueue делает poll-цикл (push_pcm + гейт tx).
+        _ => { d.state = next },
+    }
+}
+
+/// FINALIZING: Final/finish_timeout → вставка либо error-путь; ошибка →
+/// IDLE без вставки; повторный toggle — остаётся FINALIZING, новой сессии
+/// нет (PLAN lines 76-79).
+priv fn daemon_finalizing_effects(mut d: Daemon, event: DaemonEvent)
+    needs { UiBridge, Sink } {
+    let cur: DaemonState = d.state
+    let next: DaemonState = daemon_next(cur, event)
+    match event {
+        .Final(text) => {
+            daemon_deliver_or_error(mut d, text)
+        },
+        .FinalizeTimeout => {
+            // При таймауте вставляется последний inputTranscription (PLAN line 78).
+            let text: str = LiveTranscriber.text(d.live)
+            daemon_deliver_or_error(mut d, text)
+        },
+        .Failed(e) => {
+            // Обрыв WS / deliver_error: error + dwell + Close, текст не вставляется.
+            UiBridge.error(daemon_error_message(e))
+            d.state = .Idle
+        },
+        // Повторный toggle — остаётся FINALIZING (ответ байтом FINALIZING).
+        _ => { d.state = next },
+    }
+}
+
+/// Закрыть микрофон best-effort: true — закрыт; false — отказ (игнорируется,
+/// сессия всё равно уходит в error-путь). Именованные arms (enum MicError).
+priv fn daemon_close_mic(mut d: Daemon) -> bool needs { PcmDevice } {
+    let r: bool = try { MicSource.close(mut d.mic)?; true } catch {
+        MicError.NoDevice => false,
+        MicError.PcmError => false,
+        MicError.Underrun => false,
+    }
+    r
+}
+
+/// Неблокирующий старт финализации: activityEnd в хвост очереди +
+/// request_finish(45 s) + закрыть ALSA (PLAN line 74). Some(LiveError) —
+/// отказ; вызывающий отправляет в error-путь.
+priv fn daemon_begin_finalize(mut d: Daemon) -> Option<LiveError>
+    needs { PcmDevice, std.sys.Random, std.sys.Clock } {
+    let deadline: u64 = std.sys.Clock.now() + FINALIZE_TIMEOUT_S * 1_000_000_000
+    let lerr: Option<LiveError> = try { LiveTranscriber.request_finish(mut d.live, deadline)?; Option.None } catch {
+        err => Option.Some(err)
+    }
+    let _cl: bool = daemon_close_mic(mut d)
+    lerr
+}
+
+/// Вставка или error-путь (PLAN lines 77-79): пустой финал — не вставляем
+/// (guard); целевое окно отсутствует — не вставляем вслепую (FocusLost);
+/// отказ доставки — ошибка (текст остаётся в буфере обмена, PLAN line 77);
+/// успех — Close TUI (без dwell).
+priv fn daemon_deliver_or_error(mut d: Daemon, text: str)
+    needs { UiBridge, Sink } {
+    if text.len() == 0 {
+        UiBridge.error(daemon_error_message(DaemonError.EmptyTranscript))
+        d.state = .Idle
+        return ()
+    }
+    match d.target_addr {
+        .Some(addr) => {
+            let derr: Option<DaemonError> = try { Sink.deliver(text, addr)?; Option.None } catch {
+                err => Option.Some(err)
+            }
+            if derr is .Some {
+                let .Some(de) = derr else { d.state = .Idle; return () }
+                UiBridge.error(daemon_error_message(de))
+                d.state = .Idle
+                return ()
+            }
+            UiBridge.close()
+            d.state = .Idle
+        },
+        .None => {
+            UiBridge.error(daemon_error_message(DaemonError.FocusLost))
+            d.state = .Idle
+        },
+    }
+}

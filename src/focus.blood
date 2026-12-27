@@ -1,0 +1,78 @@
+/// Карточка 4: FocusGuard — Hyprland IPC (PLAN seam 4, ARCH-2 seam 4).
+/// `capture_target()` снимает адрес активного окна в момент toggle (единый
+/// писатель состояния — демон; цель фиксируется до финализации, которая идёт
+/// десятки секунд). `restore(addr)` возвращает фокус на зафиксированное окно
+/// и подтверждает `activewindow.address == addr` (≤FOCUS_CONFIRM_MS).
+/// Реальный слой — через `hyprctl` (подпроцесс; не горячий путь: capture на
+/// toggle, restore на финализации). Формат подтверждён живым `hyprctl
+/// activewindow -j`: JSON с полем `address` (hex).
+namespace blood_dictation
+
+/// seam: фокус окна (PLAN ARCH-2 seam 4).
+pub service FocusGuard default FocusGuard.Hyprland {
+    /// Адрес активного окна (hex как `activewindow.address`); .None — окна нет
+    /// или Hyprland недоступен.
+    fn capture_target() -> Option<str> fails { DaemonError };
+    /// Вернуть фокус на `addr` и подтвердить `activewindow.address == addr`
+    /// (короткий poll ≤FOCUS_CONFIRM_MS). false — фокус не подтверждён.
+    fn restore(addr: str) -> bool fails { DaemonError };
+}
+
+/// Адрес активного окна через `hyprctl activewindow -j` (поле address).
+priv fn hypr_active_address() -> Option<str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("hyprctl")
+    std.sys.arg(mut cmd, "activewindow")
+    std.sys.arg(mut cmd, "-j")
+    cmd.timeout_ns = 500_000_000
+    let out: std.sys.Output = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => return Option.None,
+        std.sys.Nonzero { .. } => return Option.None,
+    }
+    let src: [u8] = out.stdout
+    let root: std.json.Cursor = std.json.Cursor.new(src)
+    let addr: str = try { root.str_or("address", "")? } catch {
+        std.json.Bad { .. } => return Option.None,
+    }
+    if addr.len() == 0 { return Option.None }
+    Option.Some(addr)
+}
+
+layer FocusGuard.Hyprland: FocusGuard needs { std.sys.Process, std.sys.Clock } {
+    fn capture_target() -> Option<str> fails { DaemonError } {
+        hypr_active_address()
+    }
+
+    fn restore(addr: str) -> bool fails { DaemonError } {
+        // Hyprland 0.56 Lua: hl.dsp.focus(...) ВОЗВРАЩАЕТ диспетчер, его надо
+        // исполнить через hl.dispatch(...) (паттерн Omarchy
+        // monitor-workspaces.lua:332). Голый `eval "hl.dsp.focus(...)"` отвечает
+        // ok, но фокус НЕ переносит — живой тест подтвердил. Старая форма
+        // `dispatch focuswindow address <addr>` не парсится Lua-конфигом.
+        let script: str = "hl.dispatch(hl.dsp.focus({window='address:"
+        script.push(addr)
+        script.push("'}))")
+        // Подтверждение: activewindow.address == addr, poll ≤FOCUS_CONFIRM_MS.
+        // hyprctl-спам сам по себе пейсит цикл (~10-50 мс на вызов).
+        // Фокус подаём повторно на каждой итерации: TUI-окно в момент
+        // финализации ещё может подниматься и перехватывать фокус; один
+        // вызов eval иногда не переносит фокус (живой тест: intermittently
+        // focus_restored=false при целевом окне, существующем на экране).
+        let deadline: u64 = std.sys.Clock.now() + FOCUS_CONFIRM_MS * 1_000_000
+        loop {
+            let focus: std.sys.Command = std.sys.command("hyprctl")
+            std.sys.arg(mut focus, "eval")
+            std.sys.arg(mut focus, script)
+            focus.timeout_ns = 500_000_000
+            let _ok: bool = try { std.sys.Process.run(focus)?; true } catch {
+                std.sys.IoError { .. } => false,
+                std.sys.Nonzero { .. } => false,
+            }
+            let cur: Option<str> = hypr_active_address()
+            if cur is .Some {
+                let .Some(c) = cur else { continue }
+                if c == addr { return true }
+            }
+            if std.sys.Clock.now() >= deadline { return false }
+        }
+    }
+}

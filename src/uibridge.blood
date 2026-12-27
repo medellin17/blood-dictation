@@ -1,0 +1,554 @@
+/// Карточка 4: UiBridge — TUI-процесс и per-session Unix-сокет IPC (PLAN seam 3,
+/// ARCH-2 seam 3). Контракт жизненного цикла: `spawn` → ожидание `attach`
+/// (≤ATTACH_TIMEOUT_MS) → при attach передан снапшот (состояние + текст);
+/// сообщения до attach складываются в bounded-очередь (drop-oldest);
+/// `Error` держит окно (dwell ≥TUI_ERROR_DWELL_MS или до выхода TUI — hangup
+/// заменяет отдельный ack-байт) перед `Close`; `close` с закрытием fd и
+/// `unlink` per-session сокета; отказ `spawn` (нет `foot`) — деградация без
+/// TUI, запись и вставка работают. Троттл перерисовки (≤10 Гц, только при
+/// изменении текста) — на стороне TUI (src/ui.blood).
+///
+/// Протокол демон→TUI (байт-тег + payload):
+///   'S' state:u8 len:u32le text — снапшот при attach (состояние + текст);
+///   'I' len:u32le text          — interim (предпросмотр);
+///   'D' len:u32le text          — document (текст сессии, SMART замещает);
+///   'E' len:u32le text          — ошибка (dwell перед Close);
+///   'C' len:u32le text          — close (payload пуст).
+/// TUI→демон: 'A' — attach. Выход TUI = hangup — ранний ack для Error.
+///
+/// Сокет: `$XDG_RUNTIME_DIR/blood-dictation-tui.sock`, 0600, stale unlink
+/// перед bind (единственный писатель — демон; TUI — клиент).
+namespace blood_dictation
+
+/// Bounded-очередь кадров до attach: drop-oldest на переполнении (PLAN seam 3).
+pub const UI_PRE_ATTACH_QUEUE: u64 = 32
+
+/// Теги кадров (см. заголовок файла).
+pub const UI_TAG_SNAPSHOT: u8 = 0x53 // 'S'
+pub const UI_TAG_INTERIM: u8 = 0x49 // 'I'
+pub const UI_TAG_DOCUMENT: u8 = 0x44 // 'D'
+pub const UI_TAG_ERROR: u8 = 0x45 // 'E'
+pub const UI_TAG_CLOSE: u8 = 0x43 // 'C'
+pub const UI_TAG_ATTACH: u8 = 0x41 // 'A' (TUI→демон)
+
+/// Ожидание 'A'-байта после accept (TUI шлёт его сразу после connect).
+priv const UI_ATTACH_READ_MS: u64 = 100
+
+pub service UiBridge default UiBridge.None {
+    /// Запустить TUI-процесс (`foot --app-id=blood-dictation-tui <self> --tui`)
+    /// и дождаться attach ≤ATTACH_TIMEOUT_MS; при attach отправить снапшот
+    /// (state + text). false — отказ spawn (нет `foot`) или сбой listen:
+    /// деградация без TUI. true без attach в таймаут — лайнер жив: кадры идут
+    /// в bounded-очередь, поздний attach подхватывается следующим вызовом.
+    fn spawn(state: DaemonState, text: str) -> bool;
+    /// Предпросмотр (interimInputTranscription). До attach — в очередь.
+    fn interim(text: str);
+    /// Текст сессии (inputTranscription). До attach — в очередь.
+    fn document(text: str);
+    /// Ошибка: отправить 'E', держать окно (dwell ≥TUI_ERROR_DWELL_MS или до
+    /// выхода TUI), затем Close + unlink. TUI нет — dwell пропускается
+    /// (окно никто не видит), только cleanup.
+    fn error(msg: str);
+    /// Close: отправить 'C', закрыть fd, unlink per-session сокета.
+    fn close();
+}
+
+/// Деградация без TUI: все вызовы — no-op, spawn отказывает. Запасной слой;
+/// демон и тесты provide Foot/фикстуру явно.
+pub layer UiBridge.None: UiBridge {
+    fn spawn(state: DaemonState, text: str) -> bool {
+        let _s: DaemonState = state
+        let _t: str = text
+        false
+    }
+    fn interim(text: str) { let _t: str = text }
+    fn document(text: str) { let _t: str = text }
+    fn error(msg: str) { let _m: str = msg }
+    fn close() { () }
+}
+
+/// Состояние Foot-слоя. Мутабельное состояние layer — только через `Mutex`
+/// (layer не может capture mut-параметр). fd хранятся как raw i32 (-1 — нет);
+/// операции оборачивают `from_raw`/`into_raw` (паттерн apps/bbat).
+priv struct UiFootState {
+    priv listen_fd: i32 = -1,
+    priv tui_fd: i32 = -1,
+    priv attached: bool = false,
+    priv spawned: bool = false,
+    priv dead: bool = false,
+    priv sock: str = "",
+    priv snap_state: u8 = 0,
+    priv snap_text: str = "",
+    priv queue: Vec<Vec<u8>>,
+}
+
+/// Конструктор состояния для `provide { UiBridge.Foot(move st) }` в main.
+pub fn ui_foot_state_new() -> std.sync.Mutex<UiFootState> {
+    std.sync.Mutex.new<UiFootState>(UiFootState { queue: Vec.new<Vec<u8>>() })
+}
+
+layer UiBridge.Foot(move st: std.sync.Mutex<UiFootState>): UiBridge
+    needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+
+    fn spawn(state: DaemonState, text: str) -> bool {
+        let path: Option<str> = tui_socket_path()
+        if path is .None { return false }
+        let .Some(sock) = path else { return false }
+        // Stale-сокет: отсутствие — не ошибка.
+        let _gone: bool = try { std.sys.Fs.remove(sock)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        let state_byte: u8 = daemon_state_byte(state)
+        let outcome: UiSpawnOutcome = try { ui_spawn_inner(sock, state_byte, text)? } catch {
+            std.sys.IoError { .. } => UiSpawnOutcome.Refused
+        }
+        match outcome {
+            .Attached { listen_fd, tui_fd } => {
+                std.sync.Mutex.with<UiFootState, ()>(st, |mut s: UiFootState| {
+                    s.listen_fd = listen_fd
+                    s.tui_fd = tui_fd
+                    s.attached = true
+                    s.spawned = true
+                    s.dead = false
+                    s.sock = sock.clone()
+                    s.snap_state = state_byte
+                    s.snap_text = text.clone()
+                    s.queue = Vec.new<Vec<u8>>()
+                })
+                true
+            },
+            .Detached { listen_fd } => {
+                std.sync.Mutex.with<UiFootState, ()>(st, |mut s: UiFootState| {
+                    s.listen_fd = listen_fd
+                    s.tui_fd = -1
+                    s.attached = false
+                    s.spawned = true
+                    s.dead = false
+                    s.sock = sock.clone()
+                    s.snap_state = state_byte
+                    s.snap_text = text.clone()
+                    s.queue = Vec.new<Vec<u8>>()
+                })
+                true
+            },
+            .Refused => {
+                std.sync.Mutex.with<UiFootState, ()>(st, |mut s: UiFootState| {
+                    s.dead = true
+                    s.attached = false
+                    s.spawned = false
+                    s.listen_fd = -1
+                    s.tui_fd = -1
+                })
+                false
+            },
+        }
+    }
+
+    fn interim(text: str) { ui_send(st, UI_TAG_INTERIM, text) }
+
+    fn document(text: str) { ui_send(st, UI_TAG_DOCUMENT, text) }
+
+    fn error(msg: str) {
+        let dead: bool = std.sync.Mutex.with<UiFootState, bool>(st, |mut s: UiFootState| -> bool { s.dead })
+        if dead { return () }
+        let attached: bool = try { ui_lazy_attach(st)? } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !attached {
+            // TUI так и не пришёл — окно никто не держит: cleanup без dwell.
+            ui_cleanup(st)
+            return ()
+        }
+        let tui_raw: i32 = std.sync.Mutex.with<UiFootState, i32>(st, |mut s: UiFootState| -> i32 { s.tui_fd })
+        let frame: Vec<u8> = ui_frame(UI_TAG_ERROR, msg)
+        let ok: bool = ui_write(tui_raw, frame)
+        if ok {
+            // Dwell ≥TUI_ERROR_DWELL_MS или до выхода TUI (hangup → readable).
+            let _early: bool = try { ui_wait_peer(tui_raw, TUI_ERROR_DWELL_MS)? } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+        ui_cleanup(st)
+    }
+
+    fn close() {
+        let dead: bool = std.sync.Mutex.with<UiFootState, bool>(st, |mut s: UiFootState| -> bool { s.dead })
+        if dead { return () }
+        let attached: bool = std.sync.Mutex.with<UiFootState, bool>(st, |mut s: UiFootState| -> bool { s.attached })
+        if attached {
+            let tui_raw: i32 = std.sync.Mutex.with<UiFootState, i32>(st, |mut s: UiFootState| -> i32 { s.tui_fd })
+            let frame: Vec<u8> = ui_frame(UI_TAG_CLOSE, "")
+            let _ok: bool = ui_write(tui_raw, frame)
+        }
+        ui_cleanup(st)
+    }
+}
+
+/// Итог spawn-внутреннего: attached в таймаут / лайнер жив без attach / отказ.
+@derive(std.Eq, std.Show, Copy)
+priv enum UiSpawnOutcome {
+    Attached { listen_fd: i32, tui_fd: i32 },
+    Detached { listen_fd: i32 },
+    Refused,
+}
+
+/// Путь TUI-сокета: `$XDG_RUNTIME_DIR/blood-dictation-tui-<pid демона>`.
+/// Уникальность по pid — гонки путей между процессами (тесты/рестарты).
+/// None — нет XDG_RUNTIME_DIR (деградация). Путь передаётся TUI через argv.
+pub fn tui_socket_path() -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let xdg: Option<str> = std.sys.Env.var("XDG_RUNTIME_DIR")
+    if xdg is .None { return Option.None }
+    let .Some(dir) = xdg else { return Option.None }
+    let pid: u32 = std.sys.Process.pid()
+    let path: str = dir.clone()
+    path.push("/blood-dictation-tui-${pid}")
+    Option.Some(path)
+}
+
+/// Кадр: тег + len:u32le + текст.
+priv fn ui_frame(tag: u8, text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len() + 5u64)
+    out.push(tag)
+    let len: u64 = text.len()
+    out.push((len & 0xFFu64).to_u8())
+    out.push(((len >> 8u64) & 0xFFu64).to_u8())
+    out.push(((len >> 16u64) & 0xFFu64).to_u8())
+    out.push(((len >> 24u64) & 0xFFu64).to_u8())
+    let bytes: [u8] = text
+    out.push_bytes(bytes)
+    out
+}
+
+/// Снапшот: 'S' + state:u8 + len:u32le + текст.
+priv fn ui_snapshot_frame(state_byte: u8, text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len() + 6u64)
+    out.push(UI_TAG_SNAPSHOT)
+    out.push(state_byte)
+    let len: u64 = text.len()
+    out.push((len & 0xFFu64).to_u8())
+    out.push(((len >> 8u64) & 0xFFu64).to_u8())
+    out.push(((len >> 16u64) & 0xFFu64).to_u8())
+    out.push(((len >> 24u64) & 0xFFu64).to_u8())
+    let bytes: [u8] = text
+    out.push_bytes(bytes)
+    out
+}
+
+/// Закрыть raw fd (best-effort): true — закрыт; false — отказ (игнорируется).
+priv fn ui_close_fd(raw: i32) -> bool needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let ok: bool = try { std.sys.Net.close(move fd)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    ok
+}
+
+/// Внутренний spawn: listen 0600 → non-blocking → foot <self> --tui →
+/// ожидание attach ≤ATTACH_TIMEOUT_MS → detach потомка (foot живёт, TUI в нём).
+/// Отказ spawn (нет foot) — cleanup и Refused; таймаут attach — Detached
+/// (лайнер жив для позднего attach).
+priv fn ui_spawn_inner(sock: str, snap_state: u8, snap_text: str) -> UiSpawnOutcome
+    needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    // Путь себя — до listen, чтобы отказ не оставлял открытого лайнера.
+    let self_path: str = std.sys.Process.self_path()?
+    let listen: std.os.Fd = std.sys.Unix.listen_with_mode(sock, 4, 0o600)?
+    let listen_raw: i32 = std.os.into_raw(move listen)
+    // Негубlocking-лайнер: поздний attach не блокирует демон. Отказ не фатален
+    // (blocking-лайнер + poll/accept работают), fd потребляется на всех путях.
+    let lis: std.os.Fd = std.os.from_raw(listen_raw)
+    let _nb: bool = try { std.sys.Net.set_nonblocking(lis, true)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _l0: i32 = std.os.into_raw(move lis)
+    let cmd: std.sys.Command = std.sys.command("foot")
+    std.sys.arg(mut cmd, "--app-id=blood-dictation-tui")
+    std.sys.arg(mut cmd, self_path)
+    std.sys.arg(mut cmd, "--tui")
+    // Путь сокета — argv TUI (уникальность по pid демона).
+    std.sys.arg(mut cmd, sock)
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = try { std.sys.spawn_io(cmd, opts)? } catch {
+        std.sys.IoError { .. } => {
+            // Отказ spawn (нет foot): закрыть лайнер, unlink — деградация.
+            let _c: bool = ui_close_fd(listen_raw)
+            let _u: bool = try { std.sys.Fs.remove(sock)?; true } catch {
+                std.sys.IoError { .. } => false
+            }
+            return UiSpawnOutcome.Refused
+        }
+    }
+    // Тотальный attach-wait: таймаут и любой отказ — None (лайнер жив).
+    let tui: Option<i32> = ui_attach_wait(listen_raw)
+    // Detach: foot continues to live (the TUI is inside it); pid is discarded.
+    // Err (rare) returns the untouched child — abort it (degraded anyway).
+    match std.sys.IoChild.detach(move child) {
+        std.Result.Ok { value: _pid } => (),
+        std.Result.Err { error: std.sys.IoDetachError { child: left, error: _ } } => std.sys.IoChild.abort(move left),
+    }
+    if tui is .None { return UiSpawnOutcome.Detached { listen_fd: listen_raw } }
+    let .Some(tui_raw) = tui else { return UiSpawnOutcome.Detached { listen_fd: listen_raw } }
+    UiSpawnOutcome.Attached { listen_fd: listen_raw, tui_fd: tui_raw }
+}
+
+/// Ожидание attach на неблокирующем лайнере: poll Readable ≤ATTACH_TIMEOUT_MS,
+/// accept, чтение 'A'. None — не за ATTACH_TIMEOUT_MS (таймаут или любой отказ;
+/// лайнер остаётся живым для позднего attach). Total.
+priv fn ui_attach_wait(listen_raw: i32) -> Option<i32>
+    needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let poller_r: Option<std.sys.Poller> = try { Option.Some(std.sys.Poll.open()?) } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    if poller_r is .None { return Option.None }
+    let .Some(poller) = poller_r else { return Option.None }
+    let interest: std.sys.Interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    let reg: bool = try { std.sys.Poll.register(mut poller, listen_raw, std.sys.Token { raw: 17u64 }, interest)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !reg {
+        let _pc: bool = try { std.sys.Poll.close(mut poller)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        return Option.None
+    }
+    let deadline: u64 = std.sys.Clock.now() + ATTACH_TIMEOUT_MS * 1_000_000u64
+    let events: Vec<std.sys.PollEvent> = Vec.new<std.sys.PollEvent>()
+    let attached: i32 = -1
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline { break }
+        let n_r: Option<u64> = try { Option.Some(std.sys.Poll.wait(mut poller, mut events, Option.Some(deadline - now))?) } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        if n_r is .None { break }
+        let .Some(n) = n_r else { break }
+        if n == 0u64 { break }
+        // accept → raw i32 (линейный Fd раскрывается внутри try; EAGAIN —
+        // соединения ещё нет, продолжаем ждать до дедлайна).
+        let lis: std.os.Fd = std.os.from_raw(listen_raw)
+        let acc_raw: i32 = -1
+        let _aerr: Option<std.sys.IoError> = try {
+            let fd: std.os.Fd = std.sys.Unix.accept(lis)?
+            acc_raw = std.os.into_raw(move fd)
+            Option.None
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        let _lis: i32 = std.os.into_raw(move lis)
+        if acc_raw < 0 { continue }
+        // 'A'-байт: короткое ожидание готовности, затем чтение.
+        let rdy_r: Option<bool> = try { Option.Some(ui_wait_peer(acc_raw, UI_ATTACH_READ_MS)?) } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        if rdy_r is .None {
+            let _c: bool = ui_close_fd(acc_raw)
+            continue
+        }
+        let .Some(rdy) = rdy_r else { let _c: bool = ui_close_fd(acc_raw); continue }
+        if !rdy {
+            let _c: bool = ui_close_fd(acc_raw)
+            continue
+        }
+        let tag: Option<u8> = ui_read_byte(acc_raw)
+        if tag is .None {
+            let _c: bool = ui_close_fd(acc_raw)
+            continue
+        }
+        let .Some(b) = tag else { let _c: bool = ui_close_fd(acc_raw); continue }
+        if b != UI_TAG_ATTACH {
+            let _c: bool = ui_close_fd(acc_raw)
+            continue
+        }
+        attached = acc_raw
+        break
+    }
+    let _d: bool = try { std.sys.Poll.deregister(mut poller, listen_raw)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _pc: bool = try { std.sys.Poll.close(mut poller)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    if attached < 0 { return Option.None }
+    Option.Some(attached)
+}
+
+/// Latch-attach: неблокирующий accept + 'A' + снапшот + выливка очереди.
+/// true — attach состоялся после вызова.
+priv fn ui_lazy_attach(st: view std.sync.Mutex<UiFootState>) -> bool
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let attached: bool = std.sync.Mutex.with<UiFootState, bool>(st, |mut s: UiFootState| -> bool { s.attached })
+    if attached { return true }
+    let listen_raw: i32 = std.sync.Mutex.with<UiFootState, i32>(st, |mut s: UiFootState| -> i32 { s.listen_fd })
+    if listen_raw < 0 { return false }
+    // accept → raw i32 (линейный Fd раскрывается внутри try; EAGAIN — поздно,
+    // attach не состоялся).
+    let lis: std.os.Fd = std.os.from_raw(listen_raw)
+    let acc_raw: i32 = -1
+    let _aerr: Option<std.sys.IoError> = try {
+        let fd: std.os.Fd = std.sys.Unix.accept(lis)?
+        acc_raw = std.os.into_raw(move fd)
+        Option.None
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let _lis: i32 = std.os.into_raw(move lis)
+    if acc_raw < 0 { return false }
+    let rdy: bool = ui_wait_peer(acc_raw, UI_ATTACH_READ_MS)?
+    if !rdy {
+        let fd: std.os.Fd = std.os.from_raw(acc_raw)
+        std.sys.Net.close(move fd)?
+        return false
+    }
+    let tag: Option<u8> = ui_read_byte(acc_raw)
+    if tag is .None {
+        let fd: std.os.Fd = std.os.from_raw(acc_raw)
+        std.sys.Net.close(move fd)?
+        return false
+    }
+    let .Some(b) = tag else {
+        let fd: std.os.Fd = std.os.from_raw(acc_raw)
+        std.sys.Net.close(move fd)?
+        return false
+    }
+    if b != UI_TAG_ATTACH {
+        let fd: std.os.Fd = std.os.from_raw(acc_raw)
+        std.sys.Net.close(move fd)?
+        return false
+    }
+    // Снапшот: состояние + текст на момент spawn; очередь наливается следом.
+    let snap_state: u8 = std.sync.Mutex.with<UiFootState, u8>(st, |mut s: UiFootState| -> u8 { s.snap_state })
+    let snap_text: str = std.sync.Mutex.with<UiFootState, str>(st, |mut s: UiFootState| -> str { s.snap_text.clone() })
+    if !ui_write(acc_raw, ui_snapshot_frame(snap_state, snap_text)) {
+        let fd: std.os.Fd = std.os.from_raw(acc_raw)
+        std.sys.Net.close(move fd)?
+        return false
+    }
+    let queued: Vec<Vec<u8>> = std.sync.Mutex.with<UiFootState, Vec<Vec<u8>>>(st, |mut s: UiFootState| -> Vec<Vec<u8>> {
+        let q: Vec<Vec<u8>> = s.queue.clone()
+        s.queue = Vec.new<Vec<u8>>()
+        q
+    })
+    let i: u64 = 0
+    while i < queued.len() {
+        let frame: [u8] = queued[i]
+        if !ui_write(acc_raw, frame) {
+            let fd: std.os.Fd = std.os.from_raw(acc_raw)
+            std.sys.Net.close(move fd)?
+            return false
+        }
+        i += 1
+    }
+    std.sync.Mutex.with<UiFootState, ()>(st, |mut s: UiFootState| {
+        s.tui_fd = acc_raw
+        s.attached = true
+    })
+    true
+}
+
+/// Отправить кадр текущей сессии: latch-attach, затем прямая запись либо
+/// bounded-очередь (drop-oldest). Сбой записи — TUI мёртв: cleanup, деградация.
+priv fn ui_send(st: view std.sync.Mutex<UiFootState>, tag: u8, text: str)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let dead: bool = std.sync.Mutex.with<UiFootState, bool>(st, |mut s: UiFootState| -> bool { s.dead })
+    if dead { return () }
+    let attached: bool = try { ui_lazy_attach(st)? } catch {
+        std.sys.IoError { .. } => false
+    }
+    let frame: Vec<u8> = ui_frame(tag, text)
+    if attached {
+        let tui_raw: i32 = std.sync.Mutex.with<UiFootState, i32>(st, |mut s: UiFootState| -> i32 { s.tui_fd })
+        let ok: bool = ui_write(tui_raw, frame)
+        if !ok { ui_cleanup(st) }
+        return ()
+    }
+    // До attach: bounded-очередь, drop-oldest.
+    std.sync.Mutex.with<UiFootState, ()>(st, |mut s: UiFootState| {
+        while s.queue.len() >= UI_PRE_ATTACH_QUEUE { s.queue.drop_front(1) }
+        s.queue.push(frame.clone())
+    })
+}
+
+/// Записать кадр в raw fd. false — peer мёртв (вызывающий деградирует).
+/// Именованный arm (IoError struct) — линейный fd потребляется на всех путях.
+priv fn ui_write(raw: i32, frame: [u8]) -> bool needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let ok: bool = try { std.sys.Net.send(fd, frame)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _r: i32 = std.os.into_raw(move fd)
+    ok
+}
+
+/// Прочитать один байт из raw fd. None — peer закрыт или отказ (деградация).
+priv fn ui_read_byte(raw: i32) -> Option<u8> needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+    let n: u64 = try { std.sys.Net.recv_upto(fd, mut buf, 1u64)? } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    let _r: i32 = std.os.into_raw(move fd)
+    if n == 0u64 { return Option.None }
+    let bytes: [u8] = buf.view_of()
+    Option.Some(bytes[0])
+}
+
+/// Ждать готовности peer (readable/hangup) ≤timeout_ms. true — готов;
+/// false — таймаут. Используется для dwell ошибки и ожидания 'A'.
+priv fn ui_wait_peer(raw: i32, timeout_ms: u64) -> bool
+    needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poller: std.sys.Poller = std.sys.Poll.open()?
+    let interest: std.sys.Interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: 23u64 }, interest)?
+    let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let events: Vec<std.sys.PollEvent> = Vec.new<std.sys.PollEvent>()
+    let ready: bool = false
+    let done: bool = false
+    while !done {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline { break }
+        let n: u64 = std.sys.Poll.wait(mut poller, mut events, Option.Some(deadline - now))?
+        if n > 0u64 { ready = true }
+        done = true
+    }
+    std.sys.Poll.deregister(mut poller, raw)?
+    std.sys.Poll.close(mut poller)?
+    ready
+}
+
+/// Cleanup: закрыть tui_fd и listen_fd, unlink сокета, dead=true. Total:
+/// каждый отказ игнорируется (cleanup best-effort, имя arm — не catch-all).
+priv fn ui_cleanup(st: view std.sync.Mutex<UiFootState>) needs { std.sys.Net, std.sys.Fs } {
+    let tui_raw: i32 = std.sync.Mutex.with<UiFootState, i32>(st, |mut s: UiFootState| -> i32 { s.tui_fd })
+    let listen_raw: i32 = std.sync.Mutex.with<UiFootState, i32>(st, |mut s: UiFootState| -> i32 { s.listen_fd })
+    let sock: str = std.sync.Mutex.with<UiFootState, str>(st, |mut s: UiFootState| -> str { s.sock.clone() })
+    if tui_raw >= 0 {
+        let fd: std.os.Fd = std.os.from_raw(tui_raw)
+        let _c: bool = try { std.sys.Net.close(move fd)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    if listen_raw >= 0 {
+        let fd: std.os.Fd = std.os.from_raw(listen_raw)
+        let _c: bool = try { std.sys.Net.close(move fd)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    if sock.len() > 0 {
+        let _u: bool = try { std.sys.Fs.remove(sock)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    std.sync.Mutex.with<UiFootState, ()>(st, |mut s: UiFootState| {
+        s.attached = false
+        s.spawned = false
+        s.dead = true
+        s.tui_fd = -1
+        s.listen_fd = -1
+        s.queue = Vec.new<Vec<u8>>()
+    })
+}

@@ -1,0 +1,228 @@
+/// Захват микрофона: seam PcmDevice (реальный слой над libasound.so.2,
+/// фикстурный слой в тестах), MicSource и байтовая очередь кадров.
+/// Контракт: SPEC.md §4/§6, PLAN.md Карточка 2, docs/wire-contract.md §6.9/§7.
+/// Геометрия: 16 kHz, s16le, моно, куски по 3200 B (100 мс) — contract.blood.
+namespace blood_dictation
+
+/// Имя устройства по умолчанию (ALSA `default` — PipeWire/pulse на этой машине).
+pub const MIC_DEVICE_NAME: str = "default"
+
+/// Потолок попыток восстановления после underrun (snd_pcm_prepare + повтор).
+/// Выбор проекта; SPEC не фиксирует. исчерпание → typed .Underrun.
+pub const MIC_MAX_UNDERRUN_RETRIES: u64 = 3
+
+/// Потолок повторов на EINTR внутри одного чтения.
+pub const MIC_EINTR_RETRIES: u64 = 3
+
+/// Ёмкость очереди кадров: 20 слотов × 3200 B = 2 с аудио (SPEC §6).
+pub const CHUNK_QUEUE_CAPACITY: u64 = 20
+
+/// Typed-ошибки микрофона (SPEC §4 сценарий 3, PLAN Карточка 2).
+@derive(std.Eq, std.Show, Copy)
+pub enum MicError {
+    /// Устройство не открыто: нет микрофона или занято.
+    NoDevice,
+    /// Отказ PCM-вызова (set_params, readi, prepare, close).
+    PcmError,
+    /// Устройство осиротело и prepare не восстановил его.
+    Underrun,
+}
+
+/// errno → действие чтения: .None — EINTR, повторить вызов;
+/// .Some(.Underrun) — EPIPE (xrun); .Some(.PcmError) — любой иной отказ.
+/// Чистая функция: тесты проверяют маппинг напрямую, без устройства
+/// (образец std.os.full_sync_unsupported, std/sys/fs/os.blood:745-748).
+pub fn mic_errno_action(code: i32) -> Option<MicError> {
+    if code == std.os.EPIPE { return Option.Some(MicError.Underrun) }
+    if code == std.os.EINTR { return Option.None }
+    Option.Some(MicError.PcmError)
+}
+
+/// Seam устройства (ARCH-2): реальный слой PcmDevice.Alsa над libasound,
+/// в тестах provide подменяется фикстурным слоем. Хендл — непрозрачный
+/// snd_pcm_t*; blocking-режим: read_bytes отдаёт полный кусок либо ошибку.
+pub service PcmDevice default PcmDevice.Alsa {
+    /// Открыть `name` на захват: s16le, interleaved, `channels`, `rate` Hz.
+    /// .None — устройство недоступно.
+    fn open_capture(name: str, rate: u32, channels: u32) -> Option<std.ffi.MutPtr<u8>> fails { MicError };
+    /// Читать в `out`; ответ — число прочитанных байт. .Underrun на xrun,
+    /// .PcmError на любой иной отказ устройства.
+    fn read_bytes(h: std.ffi.MutPtr<u8>, mut out: [u8]) -> u64 fails { MicError };
+    /// Сбросить устройство после underrun.
+    fn prepare(h: std.ffi.MutPtr<u8>) fails { MicError };
+    /// fd дескриптора для Poller демона.
+    fn descriptor_fd(h: std.ffi.MutPtr<u8>) -> i32 fails { MicError };
+    /// Закрыть устройство.
+    fn close(h: std.ffi.MutPtr<u8>) fails { MicError };
+}
+
+/// Реальный слой: блокирующий захват, s16le interleaved, EINTR-повтор.
+layer PcmDevice.Alsa: PcmDevice needs { Alsa } {
+    fn open_capture(name: str, rate: u32, channels: u32) -> Option<std.ffi.MutPtr<u8>> fails { MicError } {
+        let pcm: Option<std.ffi.MutPtr<u8>> = .None
+        // CStr живёт в арене: создание и FFI-вызов в одной области arena
+        // (паттерн std/sys/dns.blood:340), иначе указатель просрочен.
+        let rc: i32 = provide { std.mem.Arena } {
+            let c_name: std.ffi.CStr = try {
+                std.ffi.CStr.from_str(name)?
+            } catch {
+                std.Malformed { .. } => fail MicError.NoDevice,
+            }
+            Alsa.snd_pcm_open(mut pcm, c_name, SND_PCM_STREAM_CAPTURE, SND_PCM_MODE_BLOCKING) catch {
+                std.os.Errno { .. } => -1,
+            }
+        }
+        if rc != 0 { fail MicError.NoDevice }
+        let .Some(h) = pcm else { fail MicError.NoDevice }
+        let cfg: i32 = Alsa.snd_pcm_set_params(h, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, channels, rate, 0, 0) catch {
+            std.os.Errno { .. } => -1,
+        }
+        if cfg != 0 {
+            let _ = Alsa.snd_pcm_close(h) catch { std.os.Errno { .. } => 0 }
+            fail MicError.PcmError
+        }
+        // Запуск потока после настройки. Pipewire-alsa capture остаётся
+        // PREPARED до первого чтения, и poll-фд молчит (живой probe: 0
+        // событий за 5 с до start; 20 событий за 5 с после). Демон читает
+        // только по readable — без start дедлок: poll ждёт данные, данные
+        // ждут чтения. Отказ start — typed PcmError (машина в IDLE с ошибкой).
+        let st: i32 = Alsa.snd_pcm_start(h) catch { std.os.Errno { .. } => -1 }
+        if st != 0 {
+            let _ = Alsa.snd_pcm_close(h) catch { std.os.Errno { .. } => 0 }
+            fail MicError.PcmError
+        }
+        Option.Some(h)
+    }
+
+    fn read_bytes(h: std.ffi.MutPtr<u8>, mut out: [u8]) -> u64 fails { MicError } {
+        let frames: u64 = out.len() / 2
+        let attempts: u64 = 0
+        while attempts <= MIC_EINTR_RETRIES {
+            let rc: i64 = Alsa.snd_pcm_readi(h, mut out, frames) catch {
+                std.os.Errno { code } => {
+                    match mic_errno_action(code) {
+                        .None => -1,
+                        .Some(err) => fail err,
+                    }
+                },
+            }
+            if rc >= 0 { return (rc * 2).to_u64() }
+            attempts += 1
+        }
+        fail MicError.PcmError
+    }
+
+    fn prepare(h: std.ffi.MutPtr<u8>) fails { MicError } {
+        let rc: i32 = Alsa.snd_pcm_prepare(h) catch { std.os.Errno { .. } => -1 }
+        if rc != 0 { fail MicError.PcmError }
+    }
+
+    fn descriptor_fd(h: std.ffi.MutPtr<u8>) -> i32 fails { MicError } {
+        let pfds: Vec<PollFd> = [PollFd { fd: 0, events: 0, revents: 0 }]
+        let got: i32 = Alsa.snd_pcm_poll_descriptors(h, mut pfds, 1) catch {
+            std.os.Errno { .. } => -1,
+        }
+        if got < 1 { fail MicError.PcmError }
+        pfds[0].fd
+    }
+
+    fn close(h: std.ffi.MutPtr<u8>) fails { MicError } {
+        let rc: i32 = Alsa.snd_pcm_close(h) catch { std.os.Errno { .. } => -1 }
+        if rc != 0 { fail MicError.PcmError }
+    }
+}
+
+/// Один попытка чтения: .Some(байты) при успехе, .None на восстановимом
+/// underrun; прочие ошибки propagируют.
+priv fn mic_read_once(h: std.ffi.MutPtr<u8>, mut out: [u8]) -> Option<u64> needs { PcmDevice } fails { MicError } {
+    try {
+        Option.Some(PcmDevice.read_bytes(h, mut out)?)
+    } catch {
+        MicError.Underrun => Option.None,
+        _ => ?,
+    }
+}
+
+/// Источник микрофона: владеет устройством, отдаёт куски по CHUNK_BYTES
+/// и poll_fd. Underrun восстанавливается внутри (prepare + ограниченный
+/// повтор); стойкий underrun всплывает как .Underrun — демон уходит в IDLE
+/// с typed-ошибкой (SPEC сценарий 3).
+pub struct MicSource {
+    priv name: str,
+    priv rate: u32,
+    priv channels: u32,
+    priv device: Option<std.ffi.MutPtr<u8>>,
+}
+
+pub fn MicSource.new(name: str, rate: u32, channels: u32) -> MicSource {
+    MicSource { name: name.clone(), rate, channels, device: Option.None }
+}
+
+pub fn MicSource.is_open(src: MicSource) -> bool {
+    src.device is .Some
+}
+
+pub fn MicSource.open(mut src: MicSource) needs { PcmDevice } fails { MicError } {
+    let opened: Option<std.ffi.MutPtr<u8>> = PcmDevice.open_capture(src.name, src.rate, src.channels)?
+    if opened is .None { fail MicError.NoDevice }
+    src.device = opened
+}
+
+pub fn MicSource.poll_fd(src: MicSource) -> i32 needs { PcmDevice } fails { MicError } {
+    let .Some(h) = src.device else { fail MicError.PcmError }
+    PcmDevice.descriptor_fd(h)?
+}
+
+/// Заполнить `out` полным куском. Blocking-устройство отдаёт полный
+/// кусок либо ошибку; короткий прочитанный объём tratуется как повтор.
+pub fn MicSource.next_chunk(mut src: MicSource, mut out: [u8]) needs { PcmDevice } fails { MicError } {
+    let .Some(handle) = src.device else { fail MicError.PcmError }
+    loop (underruns: u64 = 0) {
+        let got: Option<u64> = mic_read_once(handle, mut out)?
+        match got {
+            .Some(n) if n == out.len() => return (),
+            _ => (),
+        }
+        PcmDevice.prepare(handle)?
+        if underruns >= MIC_MAX_UNDERRUN_RETRIES { fail MicError.Underrun }
+        continue(underruns + 1)
+    }
+}
+
+/// Закрыть устройство; повторный close — no-op.
+pub fn MicSource.close(mut src: MicSource) needs { PcmDevice } fails { MicError } {
+    let .Some(h) = src.device else { return () }
+    PcmDevice.close(h)?
+    src.device = Option.None
+}
+
+/// Ограниченная байтовая очередь кадров: drop-oldest на переполнении,
+/// наблюдаемый счётчик dropped (SPEC §6, PLAN Карточка 2). Демон качает
+/// её в WS-гейт в Карточке 4; здесь — самодостаточный компонент.
+pub struct ChunkQueue {
+    priv slots: Vec<Vec<u8>>,
+    priv dropped: u64,
+}
+
+pub fn ChunkQueue.new() -> ChunkQueue {
+    ChunkQueue { slots: Vec.with_capacity(CHUNK_QUEUE_CAPACITY), dropped: 0 }
+}
+
+/// Добавить кадр; при переполнении выкинуть самый старый и ++dropped.
+pub fn ChunkQueue.push(mut q: ChunkQueue, move chunk: Vec<u8>) {
+    while q.slots.len() >= CHUNK_QUEUE_CAPACITY {
+        q.slots.drop_front(1)
+        q.dropped += 1
+    }
+    q.slots.push(chunk)
+}
+
+/// Забрать самый старый кадр; .None если очередь пуста.
+pub fn ChunkQueue.pop(mut q: ChunkQueue) -> Option<Vec<u8>> {
+    if q.slots.is_empty() { return Option.None }
+    Option.Some(q.slots.remove(0) ?? Vec.new())
+}
+
+pub fn ChunkQueue.len(q: ChunkQueue) -> u64 { q.slots.len() }
+
+pub fn ChunkQueue.dropped(q: ChunkQueue) -> u64 { q.dropped }

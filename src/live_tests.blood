@@ -1,0 +1,548 @@
+/// Карточка 3: автотесты LiveTranscriber на sans-I/O WsClient с записанными
+/// серверными кадрами (PLAN Карточка 3: успех, interim→final, пустой ответ,
+/// разрыв, SMART-перезапись, таймаут финализации, пре-ролл до Ready, keepalive,
+/// гейт WsClient.tx, переиспользование scratch-буфера, ключ не в строках ошибок).
+/// Сеть не используется: синтетический 101 (как в contract_tests) + серверные
+/// кадры, скормленные через feed().
+namespace blood_dictation
+
+/// Нонс и маски детерминированы: std.sys.Random.Fixed = stream_bytes(0, n).
+priv fn fixed_nonce() -> [u8; 16] {
+    let raw: Vec<u8> = std.rand.stream_bytes(0, 16)
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { out[i] = raw[i] }
+    out
+}
+
+/// Синтетический 101-ответ с корректным Sec-WebSocket-Accept (паттерн
+/// contract_tests.blood, карточка 1).
+priv fn synthetic_101() -> str {
+    let key: str = std.enc.base64_str(fixed_nonce(), std.enc.Base64.Standard)
+    let accept: str = http.websocket_accept_key(key)
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+}
+
+/// Серверный text-кадр (без маски): FIN=1, opcode=0x1.
+priv fn server_text_frame(text: str) -> Vec<u8> {
+    let body: [u8] = text
+    let n: u64 = body.len()
+    let f: Vec<u8> = Vec.with_capacity(n + 14)
+    f.push(0x81u8)
+    if n < 126 {
+        f.push(n.to_u8())
+    } else if n < 65536 {
+        f.push(126u8)
+        f.push(((n >> 8) & 0xff).to_u8())
+        f.push((n & 0xff).to_u8())
+    } else {
+        f.push(127u8)
+        let k: u64 = 0
+        while k < 8 {
+            f.push(((n >> (56 - k * 8)) & 0xff).to_u8())
+            k += 1
+        }
+    }
+    f.push_bytes(body)
+    f
+}
+
+/// Серверный close-кадр с кодом (FIN=1, opcode=0x8, 2 байта кода, без маски).
+priv fn server_close_frame(code: u16) -> Vec<u8> {
+    let f: Vec<u8> = Vec.with_capacity(4)
+    f.push(0x88u8)
+    f.push(2u8)
+    f.push(((code >> 8) & 0xff).to_u8())
+    f.push(code.to_u8())
+    f
+}
+
+/// Серверный binary-кадр (без маски): FIN=1, opcode=0x2. Факт живого smoke:
+/// Google Live шлёт JSON бинарными кадрами (pretty-print), не text.
+priv fn server_binary_frame(text: str) -> Vec<u8> {
+    let body: [u8] = text
+    let n: u64 = body.len()
+    let f: Vec<u8> = Vec.with_capacity(n + 14)
+    f.push(0x82u8)
+    if n < 126 {
+        f.push(n.to_u8())
+    } else if n < 65536 {
+        f.push(126u8)
+        f.push(((n >> 8) & 0xff).to_u8())
+        f.push((n & 0xff).to_u8())
+    } else {
+        f.push(127u8)
+        let k: u64 = 0
+        while k < 8 {
+            f.push(((n >> (56 - k * 8)) & 0xff).to_u8())
+            k += 1
+        }
+    }
+    f.push_bytes(body)
+    f
+}
+
+/// Раскодировать маскированные клиентские кадры из байтов tx: payload каждого.
+priv fn decode_client_frames(wire: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.new()
+    let n: u64 = wire.len()
+    let i: u64 = 0
+    while i + 2 <= n {
+        let b1: u8 = wire[i + 1]
+        let masked: bool = (b1 & 0x80) != 0
+        let len7: u64 = (b1 & 0x7f).to_u64()
+        let len: u64 = len7
+        let p: u64 = i + 2
+        if len7 == 126 {
+            len = wire[p].to_u64() * 256 + wire[p + 1].to_u64()
+            p += 2
+        } else if len7 == 127 {
+            len = 0
+            let k: u64 = 0
+            while k < 8 {
+                len = len * 256 + wire[p + k].to_u64()
+                k += 1
+            }
+            p += 8
+        }
+        let mask: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        if masked {
+            mask = [wire[p], wire[p + 1], wire[p + 2], wire[p + 3]]
+            p += 4
+        }
+        let end: u64 = p + len
+        let payload: Vec<u8> = Vec.with_capacity(len)
+        let k2: u64 = 0
+        while k2 < len {
+            payload.push(wire[p + k2] ^ mask[(k2 % 4)])
+            k2 += 1
+        }
+        out.push(move payload)
+        i = end
+    }
+    return out
+}
+
+/// Кусок PCM с заданным заполнением.
+priv fn chunk_filled(fill: u8) -> Vec<u8> {
+    Vec.filled(CHUNK_BYTES, fill)
+}
+
+/// Довести до Open и отправить setup-кадр (upgrade и setup отправлены демоном).
+/// Вызывающий находится внутри provide { std.sys.Random.Fixed }.
+priv fn test_open_setup(mut t: LiveTranscriber) needs { std.sys.Random } fails { LiveError } {
+    t.start()?
+    t.consume_tx(t.tx_view().len())
+    t.feed(synthetic_101())?
+    t.consume_tx(t.tx_view().len())
+}
+
+/// Довести до Recording (setupComplete обработан), tx опустошён.
+priv fn test_reach_recording(mut t: LiveTranscriber) needs { std.sys.Random } fails { LiveError } {
+    test_open_setup(mut t)?
+    t.feed(server_text_frame("{\"setupComplete\":{}}"))?
+    let ev: Option<LiveEvent> = t.poll_event(0)
+    match ev {
+        .Some(LiveEvent.Ready) => (),
+        _ => assert false,
+    }
+    t.consume_tx(t.tx_view().len())
+}
+
+test "setup frame carries the contract fields and the key rides the x-goog-api-key header" {
+    provide { std.sys.Random.Fixed } {
+        let t = LiveTranscriber.new("secret-key-value", "SMART")
+        t.start()?
+        // upgrade-запрос: ключ в заголовке, в URL нет key=
+        let req: str = std.text.from_utf8_slice(t.tx_view())?
+        assert req.contains("x-goog-api-key: secret-key-value")
+        assert !req.contains("key=")
+        assert req.contains(WS_HOST)
+        t.consume_tx(t.tx_view().len())
+        t.feed(synthetic_101())?
+        // setup-кадр в tx
+        let frames: Vec<Vec<u8>> = decode_client_frames(t.tx_view())
+        assert frames.len() == 1
+        let body: [u8] = frames[0]
+        let setup: str = std.text.from_utf8_slice(body)?
+        let root: std.json.Cursor = std.json.Cursor.new(setup)
+        let s: std.json.Cursor = root.field("setup")?
+        assert s.field("model")?.as_str()? == MODEL_TRANSCRIBE
+        assert s.field("inputAudioTranscription")?.field("mode")?.as_str()? == "SMART"
+        assert s.field("generationConfig")?.field("responseModalities")?.index(0)?.as_str()? == "TEXT"
+        assert s.field("realtimeInputConfig")?.field("automaticActivityDetection")?.field("disabled")?.as_bool()? == true
+        match t.current_phase() {
+            .Connecting => (),
+            _ => assert false,
+        }
+    }
+}
+
+test "success: Ready, audio, interim, document, finish, final" {
+    provide { std.sys.Random.Fixed } {
+        let t = LiveTranscriber.new("k", "SMART")
+        test_reach_recording(mut t)?
+        // аудио-кадр уходит в tx
+        t.push_pcm(chunk_filled(7))?
+        let frames: Vec<Vec<u8>> = decode_client_frames(t.tx_view())
+        assert frames.len() == 1
+        let body: [u8] = frames[0]
+        let j: str = std.text.from_utf8_slice(body)?
+        assert j.contains("\"realtimeInput\"")
+        assert j.contains("\"audio\"")
+        assert j.contains(AUDIO_MIME)
+        assert t.sent_bytes() == CHUNK_BYTES
+        t.consume_tx(t.tx_view().len())
+        // interim — предпросмотр
+        t.feed(server_text_frame("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"hello\"}}}"))?
+        match t.poll_event(0) {
+            .Some(LiveEvent.Interim(text)) => assert text == "hello",
+            _ => assert false,
+        }
+        // interim не перезаписывает документ
+        assert t.text() == ""
+        // document — SMART замещает
+        t.feed(server_text_frame("{\"serverContent\":{\"inputTranscription\":{\"text\":\"hello world\"}}}"))?
+        match t.poll_event(0) {
+            .Some(LiveEvent.Document(text)) => assert text == "hello world",
+            _ => assert false,
+        }
+        assert t.text() == "hello world"
+        // finish неблокирующий: activityEnd в tx, фаза Finalizing
+        t.request_finish(45_000_000_000)?
+        match t.current_phase() {
+            .Finalizing => (),
+            _ => assert false,
+        }
+        let frames2: Vec<Vec<u8>> = decode_client_frames(t.tx_view())
+        assert frames2.len() == 1
+        let body2: [u8] = frames2[0]
+        let j2: str = std.text.from_utf8_slice(body2)?
+        assert j2.contains("\"activityEnd\"")
+        t.consume_tx(t.tx_view().len())
+        // финальная транскрипция + turnComplete → Final
+        t.feed(server_text_frame("{\"serverContent\":{\"inputTranscription\":{\"text\":\"hello world\"}}}"))?
+        let _ = t.poll_event(0)
+        t.feed(server_text_frame("{\"serverContent\":{\"turnComplete\":true}}"))?
+        match t.poll_event(0) {
+            .Some(LiveEvent.Final(text)) => assert text == "hello world",
+            _ => assert false,
+        }
+        match t.current_phase() {
+            .Done => (),
+            _ => assert false,
+        }
+        // после Done пир-закрытие тихо завершает сессию
+        t.feed(server_close_frame(1000))?
+        assert t.poll_event(0) is .None
+    }
+}
+
+test "SMART replaces the session text, VERBATIM concatenates, null becomes empty" {
+    provide { std.sys.Random.Fixed } {
+        let t = LiveTranscriber.new("k", "SMART")
+        test_reach_recording(mut t)?
+        t.feed(server_text_frame("{\"serverContent\":{\"inputTranscription\":{\"text\":\"aaa\"}}}"))?
+        let _ = t.poll_event(0)
+        t.feed(server_text_frame("{\"serverContent\":{\"inputTranscription\":{\"text\":\"bbb\"}}}"))?
+        let _ = t.poll_event(0)
+        assert t.text() == "bbb"
+        // text = null → "" (voice-edit в SMART)
+        t.feed(server_text_frame("{\"serverContent\":{\"inputTranscription\":{\"text\":null}}}"))?
+        match t.poll_event(0) {
+            .Some(LiveEvent.Document(text)) => assert text == "",
+            _ => assert false,
+        }
+        assert t.text() == ""
+        // VERBATIM: конкатенация сегментов
+        let v = LiveTranscriber.new("k", "VERBATIM")
+        test_reach_recording(mut v)?
+        v.feed(server_text_frame("{\"serverContent\":{\"inputTranscription\":{\"text\":\"aaa\"}}}"))?
+        let _ = v.poll_event(0)
+        v.feed(server_text_frame("{\"serverContent\":{\"inputTranscription\":{\"text\":\"bbb\"}}}"))?
+        let _ = v.poll_event(0)
+        assert v.text() == "aaabbb"
+    }
+}
+
+test "empty response: turnComplete without transcription gives an empty Final" {
+    provide { std.sys.Random.Fixed } {
+        let t = LiveTranscriber.new("k", "SMART")
+        test_reach_recording(mut t)?
+        t.feed(server_text_frame("{\"serverContent\":{\"turnComplete\":true}}"))?
+        match t.poll_event(0) {
+            .Some(LiveEvent.Final(text)) => assert text == "",
+            _ => assert false,
+        }
+        match t.current_phase() {
+            .Done => (),
+            _ => assert false,
+        }
+    }
+}
+
+test "assistant refusal without voice is not transcribed or pasted" {
+    // Живой регресс 2026-12-27: при отсутствии голоса SMART voice-edit
+    // кладёт в inputTranscription текст ответа модели, который вставлялся
+    // вместо расшифровки. Отказ отсекается и в interim, и в document;
+    // Final остаётся пустым, демон показывает «пустая расшифровка».
+    assert live_is_assistant_refusal("I'm sorry, I can't help you with that.")
+    assert live_is_assistant_refusal("I'm sorry, but I don't have any previous text to work with. Please provide the text you would like me to edit or continue.")
+    assert !live_is_assistant_refusal("I'm sorry, I'll be late today")
+    assert !live_is_assistant_refusal("Привет, как дела?")
+    provide { std.sys.Random.Fixed } {
+        let t = LiveTranscriber.new("k", "SMART")
+        test_reach_recording(mut t)?
+        t.feed(server_text_frame("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"I'm sorry, I can't help you with that.\"}}}"))?
+        t.feed(server_text_frame("{\"serverContent\":{\"inputTranscription\":{\"text\":\"I'm sorry, I can't help you with that.\"},\"turnComplete\":true}}"))?
+        match t.poll_event(0) {
+            .Some(LiveEvent.Final(text)) => assert text == "",
+            _ => assert false,
+        }
+        assert t.text() == ""
+        match t.poll_event(0) {
+            .None => (),
+            _ => assert false,
+        }
+    }
+}
+
+test "EOF surfaces Disconnected and a close frame surfaces its code" {
+    provide { std.sys.Random.Fixed } {
+        let t = LiveTranscriber.new("k", "SMART")
+        test_reach_recording(mut t)?
+        t.eof()?
+        match t.poll_event(0) {
+            .Some(LiveEvent.Error(LiveError.Disconnected)) => (),
+            _ => assert false,
+        }
+        match t.current_phase() {
+            .Done => (),
+            _ => assert false,
+        }
+        // close-кадр 1008 (inactivity/ключ) + close-эхо в tx
+        let u = LiveTranscriber.new("k", "SMART")
+        test_reach_recording(mut u)?
+        u.feed(server_close_frame(1008))?
+        match u.poll_event(0) {
+            .Some(LiveEvent.Error(LiveError.Closed { code })) => assert code == 1008,
+            _ => assert false,
+        }
+        assert u.has_tx()
+    }
+}
+
+test "finalize timeout fires past the deadline and is idempotent before it" {
+    provide { std.sys.Random.Fixed } {
+        let t = LiveTranscriber.new("k", "SMART")
+        test_reach_recording(mut t)?
+        t.request_finish(1_000)?
+        // до дедлайна события нет
+        assert t.poll_event(500) is .None
+        match t.current_phase() {
+            .Finalizing => (),
+            _ => assert false,
+        }
+        // после дедлайна — FinalizeTimeout, фаза Done
+        match t.poll_event(2_000) {
+            .Some(LiveEvent.Error(LiveError.FinalizeTimeout)) => (),
+            _ => assert false,
+        }
+        match t.current_phase() {
+            .Done => (),
+            _ => assert false,
+        }
+        // повторный request_finish в Done — no-op
+        t.request_finish(3_000)?
+        assert t.poll_event(9_000) is .None
+    }
+}
+
+test "pre-roll: chunks before Ready queue, flush after activityStart in order" {
+    provide { std.sys.Random.Fixed } {
+        let t = LiveTranscriber.new("k", "SMART")
+        t.start()?
+        t.consume_tx(t.tx_view().len())
+        // Connecting: три кусочка — в очередь, ничего не отправлено
+        t.push_pcm(chunk_filled(1))?
+        t.push_pcm(chunk_filled(2))?
+        t.push_pcm(chunk_filled(3))?
+        assert t.queued() == 3
+        assert !t.has_tx()
+        // 101 → setup в tx
+        t.feed(synthetic_101())?
+        t.consume_tx(t.tx_view().len())
+        // setupComplete → Ready → activityStart + выливка пре-ролла по порядку
+        t.feed(server_text_frame("{\"setupComplete\":{}}"))?
+        match t.poll_event(0) {
+            .Some(LiveEvent.Ready) => (),
+            _ => assert false,
+        }
+        let frames: Vec<Vec<u8>> = decode_client_frames(t.tx_view())
+        assert frames.len() == 4
+        let first: [u8] = frames[0]
+        let j0: str = std.text.from_utf8_slice(first)?
+        assert j0.contains("\"activityStart\"")
+        let i: u64 = 1
+        while i < 4 {
+            let body: [u8] = frames[i]
+            let j: str = std.text.from_utf8_slice(body)?
+            assert j.contains("\"realtimeInput\"")
+            assert j.contains("\"audio\"")
+            i += 1
+        }
+        assert t.queued() == 0
+        assert t.sent_bytes() == 3 * CHUNK_BYTES
+    }
+}
+
+test "keepalive sends a silence frame during a PCM pause and stops after finish" {
+    provide { std.sys.Random.Fixed } {
+        let t = LiveTranscriber.new("k", "SMART")
+        test_reach_recording(mut t)?
+        let before: u64 = t.sent_bytes()
+        t.push_keepalive()?
+        let frames: Vec<Vec<u8>> = decode_client_frames(t.tx_view())
+        assert frames.len() == 1
+        let body: [u8] = frames[0]
+        let j: str = std.text.from_utf8_slice(body)?
+        // 3200 нулей → base64 начинается с "AAAA"
+        assert j.contains("\"data\":\"AAAA")
+        assert j.contains(AUDIO_MIME)
+        assert t.sent_bytes() == before + CHUNK_BYTES
+        t.consume_tx(t.tx_view().len())
+        // после activityEnd keepalive не отправляется (аудио после activityEnd запрещено)
+        t.request_finish(100_000_000_000)?
+        t.consume_tx(t.tx_view().len())
+        let before2: u64 = t.sent_bytes()
+        t.push_keepalive()?
+        assert t.sent_bytes() == before2
+        assert !t.has_tx()
+    }
+}
+
+test "tx gate holds at the threshold and the queue drops the oldest with a counter" {
+    provide { std.sys.Random.Fixed } {
+        let t = LiveTranscriber.new("k", "SMART")
+        test_reach_recording(mut t)?
+        // 40 кадров без вычитки tx: гейт остановит отправку, очередь ограничена
+        let i: u64 = 0
+        while i < 40 {
+            t.push_pcm(chunk_filled(9))?
+            i += 1
+        }
+        assert t.queued() == CHUNK_QUEUE_CAPACITY
+        assert t.dropped() >= 1
+        assert t.tx_view().len() >= TX_GATE_BYTES
+    }
+}
+
+test "one scratch buffer is reused across a series of frames" {
+    provide { std.sys.Random.Fixed } {
+        let t = LiveTranscriber.new("k", "SMART")
+        test_reach_recording(mut t)?
+        // первый кадр фиксирует ёмкость
+        t.push_pcm(chunk_filled(1))?
+        let cap1: u64 = t.scratch_cap()
+        assert cap1 > 0
+        let i: u64 = 0
+        while i < 5 {
+            t.push_pcm(chunk_filled(2))?
+            t.consume_tx(t.tx_view().len())
+            i += 1
+        }
+        // ёмкость не растёт: буфер переиспользуется, не реаллоцируется
+        assert t.scratch_cap() == cap1
+    }
+}
+
+test "the key value appears in no error string" {
+    provide { std.sys.Random.Fixed } {
+        let key: str = "super-secret-key-42"
+        // NoKey: start без ключа
+        let t0 = LiveTranscriber.new("", "SMART")
+        let e0: Option<LiveError> = try {
+            t0.start()?
+            Option.None
+        } catch {
+            err => Option.Some(err),
+        }
+        match e0 {
+            .Some(LiveError.NoKey) => (),
+            _ => assert false,
+        }
+        assert !map_error(LiveError.NoKey).contains(key)
+        // сценарий с ключом: malformed-сообщение
+        let t = LiveTranscriber.new(key, "SMART")
+        t.start()?
+        t.consume_tx(t.tx_view().len())
+        t.feed(synthetic_101())?
+        t.consume_tx(t.tx_view().len())
+        t.feed(server_text_frame("{\"setupComplete\":{}}"))?
+        let _ = t.poll_event(0)
+        t.consume_tx(t.tx_view().len())
+        // malformed поднимается как typed-ошибка из feed (не событие)
+        let malformed: Option<LiveError> = try {
+            t.feed(server_text_frame("{not json"))?
+            Option.None
+        } catch {
+            err => Option.Some(err),
+        }
+        match malformed {
+            .Some(LiveError.MalformedServer) => (),
+            _ => assert false,
+        }
+        // ни в одной строке ошибок нет ключа и key=
+        let all: Vec<LiveError> = [
+            LiveError.NoKey,
+            LiveError.Transport,
+            LiveError.MalformedServer,
+            LiveError.Disconnected,
+            LiveError.Closed { code: 1008 },
+            LiveError.FinalizeTimeout,
+            LiveError.InvalidPhase,
+        ]
+        let i: u64 = 0
+        while i < all.len() {
+            let msg: str = map_error(all[i])
+            assert !msg.contains(key)
+            assert !msg.contains("key=")
+            i += 1
+        }
+    }
+}
+
+test "binary frames carry the same JSON as text frames (Google Live wire fact)" {
+    provide { std.sys.Random.Fixed } {
+        // setupComplete в binary-кадре → Ready
+        let u = LiveTranscriber.new("k", "SMART")
+        test_open_setup(mut u)?
+        u.feed(server_binary_frame("{\"setupComplete\":{}}"))?
+        match u.poll_event(0) {
+            .Some(LiveEvent.Ready) => (),
+            _ => assert false,
+        }
+        // транскрипция в binary-кадре → Document и текст сессии
+        u.feed(server_binary_frame("{\"serverContent\":{\"inputTranscription\":{\"text\":\"privet\"}}}"))?
+        match u.poll_event(0) {
+            .Some(LiveEvent.Document(text)) => assert text == "privet",
+            _ => assert false,
+        }
+        assert u.text() == "privet"
+        // не-UTF8 binary-кадр → MalformedServer из feed
+        let bad: Vec<u8> = Vec.with_capacity(4)
+        bad.push(0x82u8)
+        bad.push(2u8)
+        bad.push(0xffu8)
+        bad.push(0xfdu8)
+        let err: Option<LiveError> = try {
+            u.feed(bad)?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        match err {
+            .Some(LiveError.MalformedServer) => (),
+            _ => assert false,
+        }
+    }
+}

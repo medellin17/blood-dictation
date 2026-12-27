@@ -1,0 +1,68 @@
+/// Карточка 4: автотесты TUI (PLAN «Как проверить?»: `tui.TestApp` рендер без
+/// escape, санитизация управляющих символов, парсер кадров). Headless — без
+/// терминала и сокетов: `tui.TestApp` рисует в память, `ui_sanitize`/`ui_stream_*`
+/// — чистые функции.
+namespace blood_dictation
+
+test "tui renders state name and transcript text" {
+    let state: UiState = UiState { state_byte: 2u8, text: "привет мир", error: "", has_error: false }
+    let app: tui.TestApp<UiMsg> = tui.TestApp.new<UiMsg>(80u16, 24u16)
+    app.draw { mut v => ui_build(mut v, state.clone()) }
+    assert app.contains("Blood dictation")
+    assert app.contains("RECORDING")
+    assert app.contains("привет мир")
+}
+
+test "tui renders error instead of transcript" {
+    let state: UiState = UiState { state_byte: 2u8, text: "старый", error: "нет ключа", has_error: true }
+    let app: tui.TestApp<UiMsg> = tui.TestApp.new<UiMsg>(80u16, 24u16)
+    app.draw { mut v => ui_build(mut v, state.clone()) }
+    assert app.contains("нет ключа")
+    assert !app.contains("старый")
+}
+
+test "tui renders idle placeholder when text empty" {
+    let state: UiState = UiState { state_byte: 0u8, text: "", error: "", has_error: false }
+    let app: tui.TestApp<UiMsg> = tui.TestApp.new<UiMsg>(80u16, 24u16)
+    app.draw { mut v => ui_build(mut v, state.clone()) }
+    assert app.contains("IDLE")
+    assert app.contains("Говорите")
+}
+
+test "ui_sanitize replaces control characters with space" {
+    assert ui_sanitize("a\u{0}b") == "a b"
+    assert ui_sanitize("x\u{1B}y") == "x y"
+    assert ui_sanitize("del\u{7F}x") == "del x"
+    assert ui_sanitize("plain текст") == "plain текст"
+}
+
+test "ui_stream_next needs a full frame before returning one" {
+    let stream: UiStream = ui_stream_new()
+    assert ui_stream_next(mut stream) is .None
+    // 'I' + неполный заголовок (только байт длины) — incomplete.
+    let partial: [u8] = [UI_TAG_INTERIM, 0x03u8]
+    ui_stream_feed(mut stream, partial)
+    assert ui_stream_next(mut stream) is .None
+    // достроить: остальные байты длины + "abc".
+    let rest: [u8] = [0x00u8, 0x00u8, 0x00u8, 0x61u8, 0x62u8, 0x63u8]
+    ui_stream_feed(mut stream, rest)
+    let got: Option<UiFrame> = ui_stream_next(mut stream)
+    assert got is .Some
+    match got {
+        .Some(UiFrame.Interim(t)) => assert t == "abc",
+        _ => assert false,
+    }
+}
+
+test "ui_stream_next sanitizes control chars inside a frame" {
+    let stream: UiStream = ui_stream_new()
+    // 'I' + len=5 + "a\0bcd" → "a bcd".
+    let frame: [u8] = [UI_TAG_INTERIM, 0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x61u8, 0x00u8, 0x62u8, 0x63u8, 0x64u8]
+    ui_stream_feed(mut stream, frame)
+    let got: Option<UiFrame> = ui_stream_next(mut stream)
+    assert got is .Some
+    match got {
+        .Some(UiFrame.Interim(t)) => assert t == "a bcd",
+        _ => assert false,
+    }
+}

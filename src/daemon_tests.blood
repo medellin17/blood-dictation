@@ -1,0 +1,798 @@
+/// Карточка 4: автотесты чистой таблицы переходов демона и мапперов ошибок
+/// (PLAN Карточка 4 «Как проверить?»: таблица переходов, второй toggle в
+/// FINALIZING, ошибка без ключа; строки ошибок без ключа и key=).
+/// Чистые функции — без seam'ов и I/O.
+namespace blood_dictation
+
+test "idle: toggle goes connecting, anything else stays idle" {
+    assert daemon_next(.Idle, .Toggle) is .Connecting
+    assert daemon_next(.Idle, .PcmChunk) is .Idle
+    assert daemon_next(.Idle, .Ready) is .Idle
+    assert daemon_next(.Idle, .Interim("x")) is .Idle
+    assert daemon_next(.Idle, .Final("x")) is .Idle
+    assert daemon_next(.Idle, .Failed(.Transport)) is .Idle
+    assert daemon_next(.Idle, .ConnectTimeout) is .Idle
+    assert daemon_next(.Idle, .LimitReached) is .Idle
+    assert daemon_next(.Idle, .KeepaliveTimer) is .Idle
+}
+
+test "connecting: ready records, toggle/error/timeout idle, pcm stays" {
+    assert daemon_next(.Connecting, .Ready) is .Recording
+    assert daemon_next(.Connecting, .Toggle) is .Idle
+    assert daemon_next(.Connecting, .Failed(.Disconnected)) is .Idle
+    assert daemon_next(.Connecting, .ConnectTimeout) is .Idle
+    // пре-ролл: pcm-кадр не меняет состояние
+    assert daemon_next(.Connecting, .PcmChunk) is .Connecting
+    assert daemon_next(.Connecting, .KeepaliveTimer) is .Connecting
+}
+
+test "recording: toggle and limit finalize, error idles, data stays" {
+    assert daemon_next(.Recording, .Toggle) is .Finalizing
+    assert daemon_next(.Recording, .LimitReached) is .Finalizing
+    assert daemon_next(.Recording, .Failed(.NoDevice)) is .Idle
+    assert daemon_next(.Recording, .Failed(.Underrun)) is .Idle
+    // данные и keepalive не меняют состояние
+    assert daemon_next(.Recording, .PcmChunk) is .Recording
+    assert daemon_next(.Recording, .KeepaliveTimer) is .Recording
+    assert daemon_next(.Recording, .Interim("p")) is .Recording
+    assert daemon_next(.Recording, .Document("d")) is .Recording
+    assert daemon_next(.Recording, .Ready) is .Recording
+}
+
+test "finalizing: second toggle stays, final/timeout/error idle" {
+    // второй toggle в FINALIZING — не создаёт вторую сессию (SPEC §4,PLAN:76)
+    assert daemon_next(.Finalizing, .Toggle) is .Finalizing
+    assert daemon_next(.Finalizing, .PcmChunk) is .Finalizing
+    assert daemon_next(.Finalizing, .KeepaliveTimer) is .Finalizing
+    assert daemon_next(.Finalizing, .Interim("p")) is .Finalizing
+    // финал и таймаут → IDLE (эффект вставки/empty-ошибки — в handle)
+    assert daemon_next(.Finalizing, .Final("t")) is .Idle
+    assert daemon_next(.Finalizing, .FinalizeTimeout) is .Idle
+    assert daemon_next(.Finalizing, .Failed(.Transport)) is .Idle
+    assert daemon_next(.Finalizing, .Failed(.DeliverError)) is .Idle
+    // Ready в FINALIZING не возвращает в RECORDING
+    assert daemon_next(.Finalizing, .Ready) is .Finalizing
+}
+
+test "error mappers: live and mic errors map to daemon errors" {
+    assert daemon_error_of(.NoKey) is .MissingApiKey
+    assert daemon_error_of(.Transport) is .Transport
+    assert daemon_error_of(.MalformedServer) is .MalformedServer
+    assert daemon_error_of(.Disconnected) is .Disconnected
+    match daemon_error_of(.Closed { code: 1008 }) {
+        .Closed { code } => assert code == 1008,
+        _ => assert false,
+    }
+    assert daemon_error_of(.FinalizeTimeout) is .FinalizeTimeout
+    assert daemon_error_of(.InvalidPhase) is .InvalidPhase
+    assert daemon_mic_error_of(.NoDevice) is .NoDevice
+    assert daemon_mic_error_of(.PcmError) is .PcmError
+    assert daemon_mic_error_of(.Underrun) is .Underrun
+}
+
+test "daemon error strings carry no key value and no key=" {
+    let key: str = "super-secret-key-42"
+    let all: Vec<DaemonError> = [
+        .MissingApiKey,
+        .NoDevice,
+        .PcmError,
+        .Underrun,
+        .Transport,
+        .MalformedServer,
+        .Disconnected,
+        .Closed { code: 1008 },
+        .FinalizeTimeout,
+        .EmptyTranscript,
+        .DeliverError,
+        .FocusLost,
+        .InvalidPhase,
+        .Cancelled,
+        .ConnectTimeout,
+    ]
+    let i: u64 = 0
+    let joined: str = ""
+    while i < all.len() {
+        joined.push(daemon_error_message(all[i]))
+        joined.push("|")
+        i += 1
+    }
+    assert joined.len() > 0
+    assert !joined.contains(key)
+    assert !joined.contains("key=")
+}
+
+// === Фейки seam'ов для handle-тестов (паттерн MicFixture карточки 2:
+// Shared<Mutex<State>> + share() в слой + снимок полей после provide). ===
+
+/// Записывающее состояние UiBridge-фейка.
+priv struct UiFakeState {
+    priv spawn_calls: u64 = 0,
+    priv interim_count: u64 = 0,
+    priv document_count: u64 = 0,
+    priv error_count: u64 = 0,
+    priv close_count: u64 = 0,
+    priv last_error: str = "",
+    priv last_spawn_byte: u8 = 255,
+}
+
+priv layer UiFixture(move st: std.sync.Shared<std.sync.Mutex<UiFakeState>>): UiBridge {
+    fn spawn(state: DaemonState, text: str) -> bool {
+        let b: u8 = daemon_state_byte(state)
+        let _t: str = text
+        std.sync.Shared.with_mutex<UiFakeState, ()>(st, |mut s: UiFakeState| {
+            s.spawn_calls += 1
+            s.last_spawn_byte = b
+        })
+        true
+    }
+    fn interim(text: str) {
+        let _t: str = text
+        std.sync.Shared.with_mutex<UiFakeState, ()>(st, |mut s: UiFakeState| { s.interim_count += 1 })
+    }
+    fn document(text: str) {
+        let _t: str = text
+        std.sync.Shared.with_mutex<UiFakeState, ()>(st, |mut s: UiFakeState| { s.document_count += 1 })
+    }
+    fn error(msg: str) {
+        std.sync.Shared.with_mutex<UiFakeState, ()>(st, |mut s: UiFakeState| {
+            s.error_count += 1
+            s.last_error = msg.clone()
+        })
+    }
+    fn close() {
+        std.sync.Shared.with_mutex<UiFakeState, ()>(st, |mut s: UiFakeState| { s.close_count += 1 })
+    }
+}
+
+/// Записывающее состояние FocusGuard-фейка: `addr` — что возвращает capture
+/// ("" — окна нет), `restore_ok` — ответ restore.
+priv struct FocusFakeState {
+    priv capture_calls: u64 = 0,
+    priv restore_calls: u64 = 0,
+    priv addr: str = "",
+    priv restore_ok: bool = true,
+}
+
+priv layer FocusFixture(move st: std.sync.Shared<std.sync.Mutex<FocusFakeState>>): FocusGuard {
+    fn capture_target() -> Option<str> fails { DaemonError } {
+        let addr: str = std.sync.Shared.with_mutex<FocusFakeState, str>(st, |mut s: FocusFakeState| -> str {
+            s.capture_calls += 1
+            s.addr.clone()
+        })
+        if addr.len() == 0 { return Option.None }
+        Option.Some(addr)
+    }
+    fn restore(addr: str) -> bool fails { DaemonError } {
+        let _a: str = addr
+        std.sync.Shared.with_mutex<FocusFakeState, ()>(st, |mut s: FocusFakeState| { s.restore_calls += 1 })
+        let ok: bool = std.sync.Shared.with_mutex<FocusFakeState, bool>(st, |mut s: FocusFakeState| -> bool { s.restore_ok })
+        ok
+    }
+}
+
+/// Записывающее состояние Sink-фейка: `deliver_ok` — успех или DeliverError.
+priv struct SinkFakeState {
+    priv deliver_calls: u64 = 0,
+    priv last_text: str = "",
+    priv last_addr: str = "",
+    priv deliver_ok: bool = true,
+}
+
+priv layer SinkFixture(move st: std.sync.Shared<std.sync.Mutex<SinkFakeState>>): Sink {
+    fn deliver(text: str, target_addr: str) -> bool fails { DaemonError } {
+        std.sync.Shared.with_mutex<SinkFakeState, ()>(st, |mut s: SinkFakeState| {
+            s.deliver_calls += 1
+            s.last_text = text.clone()
+            s.last_addr = target_addr.clone()
+        })
+        let ok: bool = std.sync.Shared.with_mutex<SinkFakeState, bool>(st, |mut s: SinkFakeState| -> bool { s.deliver_ok })
+        if ok { return true }
+        fail DaemonError.DeliverError
+    }
+}
+
+/// Фикстурный PcmDevice: только счётчики open/close (handle не читает PCM).
+priv struct PcmFakeState {
+    priv open_calls: u64 = 0,
+    priv close_calls: u64 = 0,
+    priv open_ok: bool = true,
+}
+
+priv layer PcmFixture(move st: std.sync.Shared<std.sync.Mutex<PcmFakeState>>): PcmDevice {
+    fn open_capture(name: str, rate: u32, channels: u32) -> Option<std.ffi.MutPtr<u8>> fails { MicError } {
+        let _n: str = name
+        let ok: bool = std.sync.Shared.with_mutex<PcmFakeState, bool>(st, |mut s: PcmFakeState| -> bool {
+            s.open_calls += 1
+            s.open_ok
+        })
+        if !ok { return Option.None }
+        Option.Some(std.ffi.MutPtr.null())
+    }
+    fn read_bytes(h: std.ffi.MutPtr<u8>, mut out: [u8]) -> u64 fails { MicError } {
+        let _h = h
+        out.len()
+    }
+    fn prepare(h: std.ffi.MutPtr<u8>) fails { MicError } {
+        let _h = h
+    }
+    fn descriptor_fd(h: std.ffi.MutPtr<u8>) -> i32 fails { MicError } {
+        let _h = h
+        42
+    }
+    fn close(h: std.ffi.MutPtr<u8>) fails { MicError } {
+        let _h = h
+        std.sync.Shared.with_mutex<PcmFakeState, ()>(st, |mut s: PcmFakeState| { s.close_calls += 1 })
+    }
+}
+
+/// Симуляция setupComplete: сдвинуть фазу LiveTranscriber в Recording.
+/// В проде это происходит внутри feed() до выдачи события Ready; юнит-тест
+/// handle идёт без WS-хендшейка, поэтому фаза выставляется вручную
+/// (priv-поля того же пакета).
+priv fn test_ready_live(mut d: Daemon) {
+    d.live.phase = .Recording
+}
+
+// === handle-тесты: эффекты таблицы переходов через seam'ы ===
+
+test "handle: toggle without key — mic not opened, error to TUI, stays IDLE" {
+    let ust = std.sync.Shared.new_mutex<UiFakeState>(UiFakeState {})
+    let uh = ust.share()
+    let pst = std.sync.Shared.new_mutex<PcmFakeState>(PcmFakeState {})
+    let ph = pst.share()
+    let sst = std.sync.Shared.new_mutex<SinkFakeState>(SinkFakeState {})
+    let sh = sst.share()
+    let fst = std.sync.Shared.new_mutex<FocusFakeState>(FocusFakeState {})
+    let fh = fst.share()
+    defer std.sync.Shared.release_mutex<UiFakeState>(move ust)
+    defer std.sync.Shared.release_mutex<PcmFakeState>(move pst)
+    defer std.sync.Shared.release_mutex<SinkFakeState>(move sst)
+    defer std.sync.Shared.release_mutex<FocusFakeState>(move fst)
+    provide {
+        UiFixture(move uh),
+        FocusFixture(move fh),
+        PcmFixture(move ph),
+        SinkFixture(move sh),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Fixed,
+    } {
+        let d = daemon_new("", "SMART", SESSION_PCM_BYTES)
+        daemon_handle(mut d, .Toggle)
+        assert daemon_state(d) is .Idle
+        assert daemon_phase(d) is .Idle
+    }
+    let spawns: u64 = std.sync.Shared.with_mutex<UiFakeState, u64>(ust, |mut s: UiFakeState| -> u64 { s.spawn_calls })
+    let errors: u64 = std.sync.Shared.with_mutex<UiFakeState, u64>(ust, |mut s: UiFakeState| -> u64 { s.error_count })
+    let last_err: str = std.sync.Shared.with_mutex<UiFakeState, str>(ust, |mut s: UiFakeState| -> str { s.last_error.clone() })
+    let opens: u64 = std.sync.Shared.with_mutex<PcmFakeState, u64>(pst, |mut s: PcmFakeState| -> u64 { s.open_calls })
+    assert spawns == 1
+    assert errors == 1
+    assert last_err == "GEMINI_API_KEY не задан"
+    assert opens == 0
+}
+
+test "handle: toggle with key — capture target, spawn, open mic, start session" {
+    let ust = std.sync.Shared.new_mutex<UiFakeState>(UiFakeState {})
+    let uh = ust.share()
+    let fst = std.sync.Shared.new_mutex<FocusFakeState>(FocusFakeState {})
+    let fh = fst.share()
+    let pst = std.sync.Shared.new_mutex<PcmFakeState>(PcmFakeState {})
+    let ph = pst.share()
+    let sst = std.sync.Shared.new_mutex<SinkFakeState>(SinkFakeState {})
+    let sh = sst.share()
+    defer std.sync.Shared.release_mutex<UiFakeState>(move ust)
+    defer std.sync.Shared.release_mutex<FocusFakeState>(move fst)
+    defer std.sync.Shared.release_mutex<PcmFakeState>(move pst)
+    defer std.sync.Shared.release_mutex<SinkFakeState>(move sst)
+    std.sync.Shared.with_mutex<FocusFakeState, ()>(fst, |mut s: FocusFakeState| { s.addr = "0x1234" })
+    provide {
+        UiFixture(move uh),
+        FocusFixture(move fh),
+        SinkFixture(move sh),
+        PcmFixture(move ph),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Fixed,
+    } {
+        let d = daemon_new("test-key", "SMART", SESSION_PCM_BYTES)
+        daemon_handle(mut d, .Toggle)
+        assert daemon_state(d) is .Connecting
+        assert daemon_phase(d) is .Connecting
+        match daemon_target(d) {
+            .Some(a) => assert a == "0x1234",
+            .None => assert false,
+        }
+        assert daemon_connect_deadline(d) == CONNECT_TIMEOUT_S * 1_000_000_000
+    }
+    let spawns: u64 = std.sync.Shared.with_mutex<UiFakeState, u64>(ust, |mut s: UiFakeState| -> u64 { s.spawn_calls })
+    let caps: u64 = std.sync.Shared.with_mutex<FocusFakeState, u64>(fst, |mut s: FocusFakeState| -> u64 { s.capture_calls })
+    let opens: u64 = std.sync.Shared.with_mutex<PcmFakeState, u64>(pst, |mut s: PcmFakeState| -> u64 { s.open_calls })
+    assert spawns == 1
+    assert caps == 1
+    assert opens == 1
+}
+
+test "handle: interim and document reach UiBridge, state stays RECORDING" {
+    let ust = std.sync.Shared.new_mutex<UiFakeState>(UiFakeState {})
+    let uh = ust.share()
+    let fst = std.sync.Shared.new_mutex<FocusFakeState>(FocusFakeState {})
+    let fh = fst.share()
+    let pst = std.sync.Shared.new_mutex<PcmFakeState>(PcmFakeState {})
+    let ph = pst.share()
+    let sst = std.sync.Shared.new_mutex<SinkFakeState>(SinkFakeState {})
+    let sh = sst.share()
+    defer std.sync.Shared.release_mutex<UiFakeState>(move ust)
+    defer std.sync.Shared.release_mutex<FocusFakeState>(move fst)
+    defer std.sync.Shared.release_mutex<PcmFakeState>(move pst)
+    defer std.sync.Shared.release_mutex<SinkFakeState>(move sst)
+    provide {
+        UiFixture(move uh),
+        FocusFixture(move fh),
+        SinkFixture(move sh),
+        PcmFixture(move ph),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Fixed,
+    } {
+        std.sync.Shared.with_mutex<FocusFakeState, ()>(fst, |mut s: FocusFakeState| { s.addr = "0xab" })
+        let d = daemon_new("k", "SMART", SESSION_PCM_BYTES)
+        daemon_handle(mut d, .Toggle)
+        assert daemon_state(d) is .Connecting
+        test_ready_live(mut d)
+        daemon_handle(mut d, .Ready)
+        assert daemon_state(d) is .Recording
+        daemon_handle(mut d, .Interim("privet"))
+        assert daemon_state(d) is .Recording
+        daemon_handle(mut d, .Document("dokument"))
+        assert daemon_state(d) is .Recording
+    }
+    let interims: u64 = std.sync.Shared.with_mutex<UiFakeState, u64>(ust, |mut s: UiFakeState| -> u64 { s.interim_count })
+    let docs: u64 = std.sync.Shared.with_mutex<UiFakeState, u64>(ust, |mut s: UiFakeState| -> u64 { s.document_count })
+    assert interims == 1
+    assert docs == 1
+}
+
+test "handle: empty final in FINALIZING — not pasted, error, IDLE" {
+    let ust = std.sync.Shared.new_mutex<UiFakeState>(UiFakeState {})
+    let uh = ust.share()
+    let fst = std.sync.Shared.new_mutex<FocusFakeState>(FocusFakeState {})
+    let fh = fst.share()
+    let pst = std.sync.Shared.new_mutex<PcmFakeState>(PcmFakeState {})
+    let ph = pst.share()
+    let sst = std.sync.Shared.new_mutex<SinkFakeState>(SinkFakeState {})
+    let sh = sst.share()
+    defer std.sync.Shared.release_mutex<UiFakeState>(move ust)
+    defer std.sync.Shared.release_mutex<FocusFakeState>(move fst)
+    defer std.sync.Shared.release_mutex<PcmFakeState>(move pst)
+    defer std.sync.Shared.release_mutex<SinkFakeState>(move sst)
+    provide {
+        UiFixture(move uh),
+        FocusFixture(move fh),
+        SinkFixture(move sh),
+        PcmFixture(move ph),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Fixed,
+    } {
+        std.sync.Shared.with_mutex<FocusFakeState, ()>(fst, |mut s: FocusFakeState| { s.addr = "0xab" })
+        let d = daemon_new("k", "SMART", SESSION_PCM_BYTES)
+        daemon_handle(mut d, .Toggle)
+        test_ready_live(mut d)
+        daemon_handle(mut d, .Ready)
+        daemon_handle(mut d, .Toggle)
+        assert daemon_state(d) is .Finalizing
+        daemon_handle(mut d, .Final(""))
+        assert daemon_state(d) is .Idle
+    }
+    let delivers: u64 = std.sync.Shared.with_mutex<SinkFakeState, u64>(sst, |mut s: SinkFakeState| -> u64 { s.deliver_calls })
+    let errors: u64 = std.sync.Shared.with_mutex<UiFakeState, u64>(ust, |mut s: UiFakeState| -> u64 { s.error_count })
+    let last_err: str = std.sync.Shared.with_mutex<UiFakeState, str>(ust, |mut s: UiFakeState| -> str { s.last_error.clone() })
+    let closes: u64 = std.sync.Shared.with_mutex<UiFakeState, u64>(ust, |mut s: UiFakeState| -> u64 { s.close_count })
+    assert delivers == 0
+    assert errors == 1
+    assert last_err == "пустая расшифровка"
+    assert closes == 0
+}
+
+test "handle: final pastes to target and closes TUI" {
+    let ust = std.sync.Shared.new_mutex<UiFakeState>(UiFakeState {})
+    let uh = ust.share()
+    let fst = std.sync.Shared.new_mutex<FocusFakeState>(FocusFakeState {})
+    let fh = fst.share()
+    let pst = std.sync.Shared.new_mutex<PcmFakeState>(PcmFakeState {})
+    let ph = pst.share()
+    let sst = std.sync.Shared.new_mutex<SinkFakeState>(SinkFakeState {})
+    let sh = sst.share()
+    defer std.sync.Shared.release_mutex<UiFakeState>(move ust)
+    defer std.sync.Shared.release_mutex<FocusFakeState>(move fst)
+    defer std.sync.Shared.release_mutex<PcmFakeState>(move pst)
+    defer std.sync.Shared.release_mutex<SinkFakeState>(move sst)
+    provide {
+        UiFixture(move uh),
+        FocusFixture(move fh),
+        SinkFixture(move sh),
+        PcmFixture(move ph),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Fixed,
+    } {
+        std.sync.Shared.with_mutex<FocusFakeState, ()>(fst, |mut s: FocusFakeState| { s.addr = "0xabcd" })
+        let d = daemon_new("k", "SMART", SESSION_PCM_BYTES)
+        daemon_handle(mut d, .Toggle)
+        test_ready_live(mut d)
+        daemon_handle(mut d, .Ready)
+        daemon_handle(mut d, .Toggle)
+        assert daemon_state(d) is .Finalizing
+        daemon_handle(mut d, .Final("текст"))
+        assert daemon_state(d) is .Idle
+    }
+    let delivers: u64 = std.sync.Shared.with_mutex<SinkFakeState, u64>(sst, |mut s: SinkFakeState| -> u64 { s.deliver_calls })
+    let last_text: str = std.sync.Shared.with_mutex<SinkFakeState, str>(sst, |mut s: SinkFakeState| -> str { s.last_text.clone() })
+    let last_addr: str = std.sync.Shared.with_mutex<SinkFakeState, str>(sst, |mut s: SinkFakeState| -> str { s.last_addr.clone() })
+    let closes: u64 = std.sync.Shared.with_mutex<UiFakeState, u64>(ust, |mut s: UiFakeState| -> u64 { s.close_count })
+    let errors: u64 = std.sync.Shared.with_mutex<UiFakeState, u64>(ust, |mut s: UiFakeState| -> u64 { s.error_count })
+    assert delivers == 1
+    assert last_text == "текст"
+    assert last_addr == "0xabcd"
+    assert closes == 1
+    assert errors == 0
+}
+
+test "handle: second toggle in FINALIZING — no second session" {
+    let ust = std.sync.Shared.new_mutex<UiFakeState>(UiFakeState {})
+    let uh = ust.share()
+    let fst = std.sync.Shared.new_mutex<FocusFakeState>(FocusFakeState {})
+    let fh = fst.share()
+    let pst = std.sync.Shared.new_mutex<PcmFakeState>(PcmFakeState {})
+    let ph = pst.share()
+    let sst = std.sync.Shared.new_mutex<SinkFakeState>(SinkFakeState {})
+    let sh = sst.share()
+    defer std.sync.Shared.release_mutex<UiFakeState>(move ust)
+    defer std.sync.Shared.release_mutex<FocusFakeState>(move fst)
+    defer std.sync.Shared.release_mutex<PcmFakeState>(move pst)
+    defer std.sync.Shared.release_mutex<SinkFakeState>(move sst)
+    provide {
+        UiFixture(move uh),
+        FocusFixture(move fh),
+        SinkFixture(move sh),
+        PcmFixture(move ph),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Fixed,
+    } {
+        std.sync.Shared.with_mutex<FocusFakeState, ()>(fst, |mut s: FocusFakeState| { s.addr = "0xab" })
+        let d = daemon_new("k", "SMART", SESSION_PCM_BYTES)
+        daemon_handle(mut d, .Toggle)
+        test_ready_live(mut d)
+        daemon_handle(mut d, .Ready)
+        daemon_handle(mut d, .Toggle)
+        assert daemon_state(d) is .Finalizing
+        // Повторный toggle: остаётся FINALIZING, новой сессии нет.
+        daemon_handle(mut d, .Toggle)
+        assert daemon_state(d) is .Finalizing
+        assert daemon_phase(d) is .Finalizing
+    }
+    let spawns: u64 = std.sync.Shared.with_mutex<UiFakeState, u64>(ust, |mut s: UiFakeState| -> u64 { s.spawn_calls })
+    let opens: u64 = std.sync.Shared.with_mutex<PcmFakeState, u64>(pst, |mut s: PcmFakeState| -> u64 { s.open_calls })
+    let closes: u64 = std.sync.Shared.with_mutex<PcmFakeState, u64>(pst, |mut s: PcmFakeState| -> u64 { s.close_calls })
+    let delivers: u64 = std.sync.Shared.with_mutex<SinkFakeState, u64>(sst, |mut s: SinkFakeState| -> u64 { s.deliver_calls })
+    assert spawns == 1
+    assert opens == 1
+    assert closes == 1
+    assert delivers == 0
+}
+
+test "handle: autostop on injectable limit — LimitReached finalizes" {
+    let ust = std.sync.Shared.new_mutex<UiFakeState>(UiFakeState {})
+    let uh = ust.share()
+    let fst = std.sync.Shared.new_mutex<FocusFakeState>(FocusFakeState {})
+    let fh = fst.share()
+    let pst = std.sync.Shared.new_mutex<PcmFakeState>(PcmFakeState {})
+    let ph = pst.share()
+    let sst = std.sync.Shared.new_mutex<SinkFakeState>(SinkFakeState {})
+    let sh = sst.share()
+    defer std.sync.Shared.release_mutex<UiFakeState>(move ust)
+    defer std.sync.Shared.release_mutex<FocusFakeState>(move fst)
+    defer std.sync.Shared.release_mutex<PcmFakeState>(move pst)
+    defer std.sync.Shared.release_mutex<SinkFakeState>(move sst)
+    provide {
+        UiFixture(move uh),
+        FocusFixture(move fh),
+        SinkFixture(move sh),
+        PcmFixture(move ph),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Fixed,
+    } {
+        std.sync.Shared.with_mutex<FocusFakeState, ()>(fst, |mut s: FocusFakeState| { s.addr = "0xab" })
+        // Инъектируемый лимит 0: в RECORDING автостоп срабатывает сразу.
+        let d = daemon_new("k", "SMART", 0)
+        assert !daemon_autostop_hit(d)
+        daemon_handle(mut d, .Toggle)
+        assert !daemon_autostop_hit(d)
+        test_ready_live(mut d)
+        daemon_handle(mut d, .Ready)
+        assert daemon_state(d) is .Recording
+        assert daemon_autostop_hit(d)
+        daemon_handle(mut d, .LimitReached)
+        assert daemon_state(d) is .Finalizing
+        assert daemon_phase(d) is .Finalizing
+        // Дефолтный лимит — не бьётся при 0 отправленных байтах.
+        let d2 = daemon_new("k", "SMART", SESSION_PCM_BYTES)
+        assert !daemon_autostop_hit(d2)
+    }
+    let closes: u64 = std.sync.Shared.with_mutex<PcmFakeState, u64>(pst, |mut s: PcmFakeState| -> u64 { s.close_calls })
+    assert closes == 1
+}
+
+test "handle: final without target window — FocusLost, no blind paste" {
+    let ust = std.sync.Shared.new_mutex<UiFakeState>(UiFakeState {})
+    let uh = ust.share()
+    let fst = std.sync.Shared.new_mutex<FocusFakeState>(FocusFakeState {})
+    let fh = fst.share()
+    let pst = std.sync.Shared.new_mutex<PcmFakeState>(PcmFakeState {})
+    let ph = pst.share()
+    let sst = std.sync.Shared.new_mutex<SinkFakeState>(SinkFakeState {})
+    let sh = sst.share()
+    defer std.sync.Shared.release_mutex<UiFakeState>(move ust)
+    defer std.sync.Shared.release_mutex<FocusFakeState>(move fst)
+    defer std.sync.Shared.release_mutex<PcmFakeState>(move pst)
+    defer std.sync.Shared.release_mutex<SinkFakeState>(move sst)
+    provide {
+        UiFixture(move uh),
+        FocusFixture(move fh),
+        SinkFixture(move sh),
+        PcmFixture(move ph),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Fixed,
+    } {
+        // capture_target → None (окна нет): target не фиксируется.
+        let d = daemon_new("k", "SMART", SESSION_PCM_BYTES)
+        daemon_handle(mut d, .Toggle)
+        assert daemon_state(d) is .Connecting
+        test_ready_live(mut d)
+        daemon_handle(mut d, .Ready)
+        match daemon_target(d) {
+            .Some(_) => assert false,
+            .None => (),
+        }
+        daemon_handle(mut d, .Ready)
+        daemon_handle(mut d, .Toggle)
+        daemon_handle(mut d, .Final("текст"))
+        assert daemon_state(d) is .Idle
+    }
+    let delivers: u64 = std.sync.Shared.with_mutex<SinkFakeState, u64>(sst, |mut s: SinkFakeState| -> u64 { s.deliver_calls })
+    let last_err: str = std.sync.Shared.with_mutex<UiFakeState, str>(ust, |mut s: UiFakeState| -> str { s.last_error.clone() })
+    assert delivers == 0
+    assert last_err == "целевое окно недоступно"
+}
+
+test "handle: deliver failure — error, no double paste" {
+    let ust = std.sync.Shared.new_mutex<UiFakeState>(UiFakeState {})
+    let uh = ust.share()
+    let fst = std.sync.Shared.new_mutex<FocusFakeState>(FocusFakeState {})
+    let fh = fst.share()
+    let pst = std.sync.Shared.new_mutex<PcmFakeState>(PcmFakeState {})
+    let ph = pst.share()
+    let sst = std.sync.Shared.new_mutex<SinkFakeState>(SinkFakeState {})
+    let sh = sst.share()
+    defer std.sync.Shared.release_mutex<UiFakeState>(move ust)
+    defer std.sync.Shared.release_mutex<FocusFakeState>(move fst)
+    defer std.sync.Shared.release_mutex<PcmFakeState>(move pst)
+    defer std.sync.Shared.release_mutex<SinkFakeState>(move sst)
+    provide {
+        UiFixture(move uh),
+        FocusFixture(move fh),
+        SinkFixture(move sh),
+        PcmFixture(move ph),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Fixed,
+    } {
+        std.sync.Shared.with_mutex<FocusFakeState, ()>(fst, |mut s: FocusFakeState| { s.addr = "0xab" })
+        std.sync.Shared.with_mutex<SinkFakeState, ()>(sst, |mut s: SinkFakeState| { s.deliver_ok = false })
+        let d = daemon_new("k", "SMART", SESSION_PCM_BYTES)
+        daemon_handle(mut d, .Toggle)
+        test_ready_live(mut d)
+        daemon_handle(mut d, .Ready)
+        daemon_handle(mut d, .Toggle)
+        daemon_handle(mut d, .Final("текст"))
+        assert daemon_state(d) is .Idle
+    }
+    let delivers: u64 = std.sync.Shared.with_mutex<SinkFakeState, u64>(sst, |mut s: SinkFakeState| -> u64 { s.deliver_calls })
+    let last_err: str = std.sync.Shared.with_mutex<UiFakeState, str>(ust, |mut s: UiFakeState| -> str { s.last_error.clone() })
+    let closes: u64 = std.sync.Shared.with_mutex<UiFakeState, u64>(ust, |mut s: UiFakeState| -> u64 { s.close_count })
+    assert delivers == 1
+    assert last_err == "ошибка доставки текста"
+    assert closes == 0
+}
+
+test "handle: toggle with mic failure — error, stays IDLE, session not started" {
+    let ust = std.sync.Shared.new_mutex<UiFakeState>(UiFakeState {})
+    let uh = ust.share()
+    let fst = std.sync.Shared.new_mutex<FocusFakeState>(FocusFakeState {})
+    let fh = fst.share()
+    let pst = std.sync.Shared.new_mutex<PcmFakeState>(PcmFakeState {})
+    let ph = pst.share()
+    let sst = std.sync.Shared.new_mutex<SinkFakeState>(SinkFakeState {})
+    let sh = sst.share()
+    defer std.sync.Shared.release_mutex<UiFakeState>(move ust)
+    defer std.sync.Shared.release_mutex<FocusFakeState>(move fst)
+    defer std.sync.Shared.release_mutex<PcmFakeState>(move pst)
+    defer std.sync.Shared.release_mutex<SinkFakeState>(move sst)
+    provide {
+        UiFixture(move uh),
+        FocusFixture(move fh),
+        SinkFixture(move sh),
+        PcmFixture(move ph),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Fixed,
+    } {
+        std.sync.Shared.with_mutex<PcmFakeState, ()>(pst, |mut s: PcmFakeState| { s.open_ok = false })
+        std.sync.Shared.with_mutex<FocusFakeState, ()>(fst, |mut s: FocusFakeState| { s.addr = "0xab" })
+        let d = daemon_new("k", "SMART", SESSION_PCM_BYTES)
+        daemon_handle(mut d, .Toggle)
+        assert daemon_state(d) is .Idle
+        assert daemon_phase(d) is .Idle
+    }
+    let last_err: str = std.sync.Shared.with_mutex<UiFakeState, str>(ust, |mut s: UiFakeState| -> str { s.last_error.clone() })
+    let caps: u64 = std.sync.Shared.with_mutex<FocusFakeState, u64>(fst, |mut s: FocusFakeState| -> u64 { s.capture_calls })
+    let spawns: u64 = std.sync.Shared.with_mutex<UiFakeState, u64>(ust, |mut s: UiFakeState| -> u64 { s.spawn_calls })
+    assert last_err == "микрофон недоступен"
+    assert caps == 1
+    assert spawns == 1
+}
+
+// === UiBridge.Foot — реальный слой (PLAN: «attach/dwell UiBridge»). ===
+// Тест играет роль TUI-peer: connect + 'A', чтение кадров. spawn запускает
+// настоящий foot: потомок (тест-бинарник) перезапускает сюиту; пути сокета
+// уникальны по pid — коллизий между поколениями нет. peer хранится как raw
+// i32 (линейный Fd оборачивается on-demand), хелперы тотальны.
+
+/// Прочитать один байт из raw fd. None — EOF или отказ.
+priv fn peer_read_u8(raw: i32) -> Option<u8> needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+    let n: u64 = try { std.sys.Net.recv_upto(fd, mut buf, 1u64)? } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    let _r: i32 = std.os.into_raw(move fd)
+    if n == 0u64 { return Option.None }
+    let b: [u8] = buf.view_of()
+    Option.Some(b[0])
+}
+
+/// Прочитать len:u32le из raw fd. На отказ — 0 (тест ловит ассертом).
+priv fn peer_read_len(raw: i32) -> u64 needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    let got: u64 = 0
+    while got < 4u64 {
+        let n: u64 = try { std.sys.Net.recv_upto(fd, mut buf, 4u64 - got)? } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 { break }
+        got += n
+    }
+    let _r: i32 = std.os.into_raw(move fd)
+    if got < 4u64 { return 0u64 }
+    let b: [u8] = buf.view_of()
+    b[0].to_u64() + (b[1].to_u64() << 8u64) + (b[2].to_u64() << 16u64) + (b[3].to_u64() << 24u64)
+}
+
+/// Прочитать текст длины len из raw fd. На отказ — "" (тест ловит ассертом).
+priv fn peer_read_text(raw: i32, len: u64) -> str needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    let got: u64 = 0
+    while got < len {
+        let n: u64 = try { std.sys.Net.recv_upto(fd, mut buf, len - got)? } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 { break }
+        got += n
+    }
+    let _r: i32 = std.os.into_raw(move fd)
+    let b: [u8] = buf.view_of()
+    let s: str = try { std.text.from_utf8_slice(b)? } catch {
+        std.Malformed { .. } => "<malformed>"
+    }
+    s
+}
+
+/// Закрыть raw fd (best-effort).
+priv fn peer_close(raw: i32) needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let _c: bool = try { std.sys.Net.close(move fd)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Сокет unlink'нут: connect после close — отказ (NotFound).
+priv fn peer_socket_gone(sock: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    let re: Option<std.os.Fd> = try { Option.Some(std.sys.Unix.connect(sock)?) } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let gone: bool = match re {
+        .Some(fd) => { peer_close(std.os.into_raw(move fd)); false },
+        .None => true,
+    }
+    gone
+}
+
+test "UiBridge.Foot: attach snapshot, bounded queue flush, close+unlink" {
+    let st = ui_foot_state_new()
+    provide { std.sys.Host, UiBridge.Foot(move st) } {
+        let path_opt: Option<str> = tui_socket_path()
+        assert path_opt is .Some
+        let sock: str = path_opt ?? ""
+        let spawned: bool = UiBridge.spawn(.Connecting, "")
+        assert spawned
+        // interim до attach — в bounded-очередь.
+        UiBridge.interim("pre")
+        // Тест — TUI-peer: connect + 'A'.
+        let peer_fd: std.os.Fd = std.sys.Unix.connect(sock)?
+        let peer: i32 = std.os.into_raw(move peer_fd)
+        let pf: std.os.Fd = std.os.from_raw(peer)
+        let a: [u8] = "A"
+        let _sa: bool = try { std.sys.Net.send(pf, a)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        let _pf: i32 = std.os.into_raw(move pf)
+        // document — lazy attach: снапшот + выливка очереди + прямая запись.
+        UiBridge.document("doc")
+        // Читаем: 'S' снапшот (state=Connecting, текст ""), 'I' pre, 'D' doc.
+        let t1: u8 = peer_read_u8(peer) ?? 0xFFu8
+        assert t1 == UI_TAG_SNAPSHOT
+        let state_b: u8 = peer_read_u8(peer) ?? 0xFFu8
+        assert state_b == daemon_state_byte(.Connecting)
+        let len1: u64 = peer_read_len(peer)
+        assert len1 == 0u64
+        let t2: u8 = peer_read_u8(peer) ?? 0xFFu8
+        assert t2 == UI_TAG_INTERIM
+        let len2: u64 = peer_read_len(peer)
+        let txt2: str = peer_read_text(peer, len2)
+        assert txt2 == "pre"
+        let t3: u8 = peer_read_u8(peer) ?? 0xFFu8
+        assert t3 == UI_TAG_DOCUMENT
+        let len3: u64 = peer_read_len(peer)
+        let txt3: str = peer_read_text(peer, len3)
+        assert txt3 == "doc"
+        // close — 'C' + cleanup + unlink.
+        UiBridge.close()
+        let t4: u8 = peer_read_u8(peer) ?? 0xFFu8
+        assert t4 == UI_TAG_CLOSE
+        peer_close(peer)
+        assert peer_socket_gone(sock)
+    }
+}
+
+test "UiBridge.Foot: error dwells ≥2s then cleanup+unlink" {
+    let st = ui_foot_state_new()
+    provide { std.sys.Host, UiBridge.Foot(move st) } {
+        let path_opt: Option<str> = tui_socket_path()
+        assert path_opt is .Some
+        let sock: str = path_opt ?? ""
+        let spawned: bool = UiBridge.spawn(.Recording, "snap")
+        assert spawned
+        let peer_fd: std.os.Fd = std.sys.Unix.connect(sock)?
+        let peer: i32 = std.os.into_raw(move peer_fd)
+        let pf: std.os.Fd = std.os.from_raw(peer)
+        let a: [u8] = "A"
+        let _sa: bool = try { std.sys.Net.send(pf, a)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        let _pf: i32 = std.os.into_raw(move pf)
+        let t0: u64 = std.sys.Clock.now()
+        UiBridge.error("ups")
+        let elapsed_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert elapsed_ms >= TUI_ERROR_DWELL_MS
+        // Читаем: 'S' снапшот (текст "snap") + 'E' ошибка ("ups").
+        let t1: u8 = peer_read_u8(peer) ?? 0xFFu8
+        assert t1 == UI_TAG_SNAPSHOT
+        let _sb: Option<u8> = peer_read_u8(peer)
+        let sl: u64 = peer_read_len(peer)
+        let stx: str = peer_read_text(peer, sl)
+        assert stx == "snap"
+        let t2: u8 = peer_read_u8(peer) ?? 0xFFu8
+        assert t2 == UI_TAG_ERROR
+        let el: u64 = peer_read_len(peer)
+        let etx: str = peer_read_text(peer, el)
+        assert etx == "ups"
+        peer_close(peer)
+        assert peer_socket_gone(sock)
+    }
+}

@@ -1,0 +1,27 @@
+# Blood dictation daemon — systemd user service (SPEC §4/§6, PLAN Карточка 4).
+#
+# Установка:
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/blood-dictation.service ~/.config/systemd/user/
+#   cp deploy/blood-dictation.env.example ~/.config/systemd/user/blood-dictation.env
+#   chmod 600 ~/.config/systemd/user/blood-dictation.env   # и вписать GEMINI_API_KEY
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now blood-dictation
+#
+# Ключ читается только из EnvironmentFile= (SPEC §4); в журнал и TUI не попадает.
+# Stale-сокет демон снимает сам перед bind (SIGKILL-рестарт без EADDRINUSE).
+
+[Unit]
+Description=Blood voice dictation daemon (ALSA capture + Gemini Live)
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/mnt/disk-e/vibecoding/Projects/blood-dictation/blood_dictation daemon
+EnvironmentFile=%h/.config/systemd/user/blood-dictation.env
+PassEnvironment=WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE XDG_RUNTIME_DIR
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

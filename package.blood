@@ -1,0 +1,30 @@
+/// Blood dictation: ALSA capture + raw WebSocket to gemini-transcribe-live-1.
+/// Blood TLS (pkg/tls) is pre-alpha and unaudited — accepted for a local tool.
+Package {
+    name: "blood_dictation"
+    entry: "blood_dictation.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "audio", source: .Blood, caps: [.Fs] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "snd_pcm_open",
+            "snd_pcm_set_params",
+            "snd_pcm_readi",
+            "snd_pcm_poll_descriptors",
+            "snd_pcm_close",
+            "snd_pcm_prepare",
+            "snd_pcm_start",
+            "snd_strerror",
+        ]
+        linux: Link { libs: ["asound"] }
+    }
+}

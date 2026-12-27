@@ -1,0 +1,91 @@
+# Перф-бейзлайн (Карточка 4)
+
+Дата: 2026-12-27. Машина: Hyprland 0.56 (Lua), Omarchy, ядро Arch,
+монитор DP-2 2560×1440@180. Бинарник: `blood build -o blood_dictation`
+(Blood v0.0.23), systemd `--user` сервис `blood-dictation`.
+
+Статусы: `ПОДТВЕРЖДЕНО` — замер personally по journal/systemd/ps;
+`НЕ СНЯТО` — данных для статистики недостаточно.
+
+## 1. IDLE (60 с, без сессий)
+
+Команда: `systemctl --user restart blood-dictation` → замер `MemoryCurrent`,
+`ps -o rss,pcpu`, `CPUUsageNSec` в t=0 и t=60 с (ПОДТВЕРЖДЕНО):
+
+| Метрика | t=0 | t=60 с |
+|---|---|---|
+| `MemoryCurrent` (cgroup) | 405 504 B | 299 008 B |
+| RSS (`ps`) | 4300 KiB | 4300 KiB |
+| `%CPU` (`ps`, среднее за жизнь) | 0.0 | 0.0 |
+| `CPUUsageNSec` (накопительно) | — | 6 163 000 ns (~6.2 мс за 61 с) |
+
+Вывод: демон резидентный, в IDLE не опрашивает внешние устройства и не
+потребляет измеримого CPU; память стабильна (~4.2 MiB RSS).
+
+## 2. Одна сессия с 10-секундной фразой
+
+Стенд (ПОДТВЕРЖДЕНО): `pactl load-module module-null-sink sink_name=blood_probe`,
+`default source = blood_probe.monitor`, `paplay --device=blood_probe
+/tmp/opencode/blood-smoke/phrase10s.wav` (10.000 с, 16 kHz s16le mono,
+нарезано из `Obsidian/raw/assets/voice-2026-09-30-walk-ulyana-part1.ogg`).
+После замера default source возвращён на
+`alsa_input.usb-C-Media_Electronics_Inc._USB_Audio_Device-00.mono-fallback`,
+null sink выгружен.
+
+Журнал (`journalctl --user -u blood-dictation`, ПОДТВЕРЖДЕНО):
+
+```text
+02:13:42 toggle state=CONNECTING dropped=0
+02:13:42 mic_reg fd=19
+02:13:43 event=ready
+02:13:44 event=interim
+02:13:53 toggle state=FINALIZING dropped=0
+02:13:53 deliver clipboard_owned=true
+02:13:53 deliver focus_restored=true
+02:13:53 deliver paste_sent
+02:13:53 event=final
+02:13:53 session end state=IDLE dropped=0 sent=284800 mic_chunks=89
+```
+
+| Метрика | Значение (один прогон) | Источник |
+|---|---|---|
+| hotkey → `event=ready` | <1 с (между секундами 42 и 43) | journal |
+| hotkey → `event=interim` | ~2 с (секунда 44) | journal |
+| stop → доставка (`deliver paste_sent`) + `event=final` | <1 с (все в секунде 53) | journal |
+| PCM отправлено | 284 800 B (89 кадров × 3200 B ≈ 8.9 с) | `session end` |
+| dropped | 0 | `session end` |
+| содержимое буфера | непустой кириллический транскрипт | `wl-paste -n -t text/plain` |
+
+Примечание: точность журнала systemd — 1 с, поэтому p50/p95 задержек
+**НЕ СНЯТО** (нужен серийный прогон с монотонными метками времени в демоне;
+в текущей версии логируются только состояния и секунды journald). Оценка
+«~250–350 мс типично» из раздела SPEC не подтверждена этим замером.
+
+## 3. Регрессии, найденные при снятии бейзлайна (все ПОДТВЕРЖДЕНО)
+
+| Симптом | Корень | Фикс |
+|---|---|---|
+| `mic_chunks=0`, WS 1007 ~10 с | pipewire-alsa capture остаётся `PREPARED` до первого чтения; poll-фд молчит → дедлок | `snd_pcm_start(h)` в `PcmDevice.Alsa.open_capture` (`src/mic.blood`), FFI в `src/alsa.blood` + `package.blood`; probe: 0 событий за 5 с до start, 20 после |
+| Вставка не работает, буфер пуст | `child.abort()` при `own_group: true` шлёт `kill(-pgid)` и убивает форкнутый `wl-copy`, держащий буфер | `child.detach()` в `Sink.Real.deliver` (`src/deliver.blood`) |
+| `deliver clipboard_owned=false` | `wl-paste` без `-n` добавляет `\n` (19 B → 20 B), сравнение `out.stdout == text` ложно всегда | `-n` в `clipboard_matches` + retry до 800 мс на асинхронное завладение буфером |
+| `deliver focus_restored=false` | Hyprland 0.56 Lua: `hl.dsp.focus(...)` возвращает диспетчер, а не исполняет его; `eval` отвечал `ok` без смены фокуса | `hl.dispatch(hl.dsp.focus({window='address:...'}))` в `FocusGuard.restore` (`src/focus.blood`) + повтор в цикле ≤300 мс |
+
+## 4. Ограничения
+
+- Синтетический ввод `wtype -M ctrl v` уходит из демона (`deliver paste_sent`,
+  exit 0), но тестовое окно `foot` с `clipboard-paste=Control+v` не показало
+  вставленный текст в файл-приёмник (`ГИПОТЕЗА`: особенность IME/фокуса foot
+  при программном `hl.dispatch`, не подтверждено). Факт копирования в буфер
+  и возврата фокуса подтверждён; вставка в реальное приложение проверяется
+  пользователем.
+- **Приоритет №1 (пользователь, 2026-12-27): «очень долго старт после CTRL+SPACE».**
+  Известные вклады (`ПОДТВЕРЖДЕНО` по `src/main.blood`, `src/uibridge.blood`):
+  `daemon_establish()` блокирующе делает DNS→TCP→TLS до входа в poll-цикл
+  (дедлайн handshake 15 с), затем upgrade → `setupComplete`/`Ready`;
+  `UiBridge.spawn` ждёт attach ≤500 мс; poll-слайс 25 мс + WS-probe 30 мс.
+  p50/p95 не сняты. Ускорение — отдельная задача.
+- Интермиттентное «блокирование пробела» при старте (`ГИПОТЕЗА`):
+  `daemon_establish()` выполняет DNS→TCP→TLS блокирующе, и в это окно сокет
+  toggle не опрашивается (нажатие откладывается либо, в CONNECTING, отменяет
+  сессию). Статистически не воспроизведено; отдельная задача, не закрыта
+  этой карточкой.

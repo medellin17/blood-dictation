@@ -1,0 +1,117 @@
+/// Карточка 4: Sink — доставка текста в исходное окно (PLAN seam 5, ARCH-2
+/// seam 5). `deliver(text, target_addr)`: `wl-copy --sensitive` через stdin
+/// (spawn без захвата stdout/stderr, с таймаутом) → подтверждение владения
+/// буфером (`wl-paste`) → `FocusGuard.restore(target_addr)` → `wtype -M
+/// ctrl v`. Суммарный таймаут ≤DELIVER_TIMEOUT_MS; прежний буфер обмена не
+/// восстанавливается (принятое решение, SPEC §10). Событийен в poll-цикле.
+///
+/// Отклонение от PLAN (`--paste-once` → plain `--sensitive`): живой тест на
+/// этой машине показал, что `wl-copy --paste-once` выходит после stdin и НЕ
+/// обслуживает последующий paste-запрос (`wl-paste` пуст), тогда как plain
+/// `wl-copy --sensitive` форкается и отдаёт буфер повторным запросам. Значит
+/// `--paste-once` сломал бы саму вставку (`wtype Ctrl+V` получил бы пусто).
+/// Фиксация конфликта: docs/wire-contract.md, карточка 4.
+namespace blood_dictation
+
+pub service Sink default Sink.Real {
+    /// Доставить `text` в окно `target_addr`: буфер → фокус → Ctrl+V.
+    /// false / typed-ошибка — доставка не состоялась (текст остаётся в буфере).
+    fn deliver(text: str, target_addr: str) -> bool fails { DaemonError };
+}
+
+layer Sink.Real: Sink needs { FocusGuard, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    fn deliver(text: str, target_addr: str) -> bool fails { DaemonError } {
+        // 1. wl-copy через stdin, без захвата stdio (демонизированный процесс
+        //    не держит пайпы), с таймаутом.
+        let copy: std.sys.Command = std.sys.command("wl-copy")
+        std.sys.arg(mut copy, "--sensitive")
+        copy.timeout_ns = DELIVER_TIMEOUT_MS * 1_000_000
+        let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Pipe,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let child: std.sys.IoChild = try { std.sys.spawn_io(copy, opts)? } catch {
+            _ => fail DaemonError.DeliverError,
+        }
+        let bytes: [u8] = text
+        try {
+            child.write_all(bytes)?
+            child.close_stdin()
+        } catch {
+            _ => { child.abort(); fail DaemonError.DeliverError },
+        }
+        // Родитель wl-copy форкается и выходит; потомок в ТОЙ ЖЕ process group
+        // держит буфер. `abort()` при `own_group: true` шлёт kill(-pgid) и
+        // убивает этого потомка → буфер пуст, вставка не работает (живой тест:
+        // kill -TERM -$p → wl-paste «Nothing is copied»). Поэтому только
+        // `detach()`: закрыть пайпы родителя, не трогая группу потомка.
+        let _w: Option<std.sys.Exit> = try { child.wait_within(400_000_000)? } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        // detach на POSIX всегда Ok; Err (только Windows) — линейный child
+        // возвращается внутри ошибки, его надо потребить abort().
+        let _pid: u32 = match child.detach() {
+            .Ok(pid) => pid,
+            .Err(std.sys.IoDetachError { child, .. }) => {
+                child.abort()
+                0u32
+            },
+        }
+
+        // 2. Подтверждение владения буфером: wl-paste == text. Форкнутый
+        //    wl-copy завладевает Wayland-буфером асинхронно, поэтому один
+        //    мгновенный wl-paste может ещё вернуть ПРЕДЫДУЩИЙ текст
+        //    (живой тест: deliver clipboard_owned=false, а через секунду
+        //    wl-paste отдаёт нужный текст). Короткий retry до 800 мс.
+        let owned: bool = false
+        let clip_deadline: u64 = std.sys.Clock.now() + 800_000_000
+        while !owned && std.sys.Clock.now() < clip_deadline {
+            owned = clipboard_matches(text)
+        }
+        deliver_log("deliver clipboard_owned=${owned}")
+        if !owned { fail DaemonError.DeliverError }
+
+        // 3. Возврат фокуса на зафиксированное окно (≤FOCUS_CONFIRM_MS внутри).
+        let focused: bool = FocusGuard.restore(target_addr)?
+        deliver_log("deliver focus_restored=${focused}")
+        if !focused { fail DaemonError.FocusLost }
+
+        // 4. Ctrl+V (wtype — кириллица и любая раскладка без спецобработки).
+        let paste: std.sys.Command = std.sys.command("wtype")
+        std.sys.arg(mut paste, "-M")
+        std.sys.arg(mut paste, "ctrl")
+        std.sys.arg(mut paste, "v")
+        paste.timeout_ns = DELIVER_TIMEOUT_MS * 1_000_000
+        let _ = try { std.sys.Process.run(paste)? } catch {
+            _ => fail DaemonError.DeliverError,
+        }
+        deliver_log("deliver paste_sent")
+        true
+    }
+}
+
+/// Журнал шагов доставки (только факты, без текста и ключа).
+priv fn deliver_log(line: str) needs { std.sys.Stdio } {
+    let _ok: bool = try { std.sys.Stdio.write_out("${line}\n")?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// `wl-paste -n -t text/plain` == text (подтверждение, что буфер наш).
+/// Без `-n` wl-paste добавляет завершающий `\n` к выводу, и сравнение с
+/// исходным текстом ложно всегда (живой тест: 19 байт → 20 байт).
+priv fn clipboard_matches(text: str) -> bool needs { std.sys.Process } {
+    let paste: std.sys.Command = std.sys.command("wl-paste")
+    std.sys.arg(mut paste, "-n")
+    std.sys.arg(mut paste, "-t")
+    std.sys.arg(mut paste, "text/plain")
+    paste.timeout_ns = 400_000_000
+    let out: std.sys.Output = try { std.sys.Process.run(paste)? } catch {
+        std.sys.IoError { .. } => return false,
+        std.sys.Nonzero { .. } => return false,
+    }
+    out.stdout == text
+}

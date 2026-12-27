@@ -1,0 +1,44 @@
+/// Raw-WS контракт для gemini-transcribe-live-1: константы протокола и
+/// офлайн-сборка кадра setup. Каждый факт сверен и зафиксирован в
+/// docs/wire-contract.md (источники: Live API reference, исходники pkg/http,
+/// blood map v0.0.23).
+namespace blood_dictation
+
+/// Live API WebSocket host и request target (v1beta BidiGenerateContent).
+/// Ключ уходит в заголовке x-goog-api-key, не в query-строке URL.
+pub const WS_HOST: str = "generativelanguage.googleapis.com"
+pub const WS_TARGET: str = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+
+/// Имя модели-ресурса; формат models/{model} по Live API reference.
+pub const MODEL_TRANSCRIBE: str = "models/gemini-transcribe-live-1"
+
+/// Заголовок API-ключа; не зарезервированный RFC 6455 handshake-заголовок,
+/// поэтому http.WsClient extra_headers его принимает (проверено в
+/// pkg/http/client/ws_client.blood, ws_is_reserved_header).
+pub const API_KEY_HEADER: str = "x-goog-api-key"
+
+/// RFC 6455 §4.1 GUID для Sec-WebSocket-Accept.
+pub const WS_ACCEPT_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+/// Геометрия захвата: 16 kHz, s16le, моно, куски по 100 мс = 3200 байт.
+pub const SAMPLE_RATE_HZ: u64 = 16000
+pub const CHUNK_BYTES: u64 = 3200
+
+/// Жёсткий потолок по отправленным байтам PCM: 9 минут (лимит сервера — 10).
+pub const SESSION_PCM_BYTES: u64 = 17_280_000
+
+/// Серверный inactivity-таймаут (120 с) и период keepalive (60 с), в секундах.
+pub const INACTIVITY_TIMEOUT_S: u64 = 120
+pub const KEEPALIVE_INTERVAL_S: u64 = 60
+
+/// Первое клиентское сообщение: BidiGenerateContentSetup с TEXT-модальностью,
+/// транскрипцией входного аудио и ручным activity detection.
+/// Чистая функция: без сети и часов; Карточка 3 повторит форму в scratch-буфере.
+pub fn setup_frame_json(mode: str) -> str {
+    let s: str = "{\"setup\":{\"model\":\""
+    s.push(MODEL_TRANSCRIBE)
+    s.push("\",\"generationConfig\":{\"responseModalities\":[\"TEXT\"]},\"inputAudioTranscription\":{\"mode\":\"")
+    s.push(mode)
+    s.push("\",\"languageCodes\":[]},\"realtimeInputConfig\":{\"automaticActivityDetection\":{\"disabled\":true}}}}")
+    s
+}

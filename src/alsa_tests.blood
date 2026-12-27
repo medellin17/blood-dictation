@@ -1,0 +1,19 @@
+/// Карточка 1: smoke extern service к libasound.so.2.
+/// Требование PLAN.md Карточка 1: snd_pcm_open("default", ..., CAPTURE, 0) == 0.
+namespace blood_dictation
+
+test "snd_pcm_open opens the default capture device" {
+    let pcm: Option<std.ffi.MutPtr<u8>> = .None
+    let rc: i32 = 0
+    provide { Alsa } {
+        rc = Alsa.snd_pcm_open(mut pcm, c"default", SND_PCM_STREAM_CAPTURE, SND_PCM_MODE_BLOCKING)?
+    }
+    assert rc == 0
+    assert pcm is .Some
+    let handle: std.ffi.MutPtr<u8> = pcm.unwrap_or(std.ffi.MutPtr.null())
+    let rc_close: i32 = 0
+    provide { Alsa } {
+        rc_close = Alsa.snd_pcm_close(handle)?
+    }
+    assert rc_close == 0
+}

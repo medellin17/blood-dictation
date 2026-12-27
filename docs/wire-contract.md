@@ -1,0 +1,727 @@
+# Wire-контракт: gemini-transcribe-live-1 через raw WebSocket
+
+> Карточка 1 PLAN.md. Дата: 2026-12-26.
+> Blood `v0.0.23` (`blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)`),
+> зависимости запинены в `package.lock` на тег `v0.0.23`
+> (commit `f3fc22cb0beab5bef698feaf274a7d472deb61af`).
+> Все сигнатуры Blood сняты `blood map --sig` по v0.0.23-стору и сверены
+> с исходниками; все поля протокола — по официальному reference.
+> Статусы: `ПОДТВЕРЖДЕНО` — проверено лично (код/тест/вывод инструмента).
+
+## 1. Эндпоинт и аутентификация
+
+**Эндпоинт (ПОДТВЕРЖДЕНО).**
+`wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`
+— источник: [Live API reference](https://ai.google.dev/api/live)
+(метод `BidiGenerateContent`, «WebSocket connection»); тот же путь в
+[get-started-websocket](https://ai.google.dev/gemini-api/docs/live-api/get-started-websocket).
+Версия API — `v1beta` (совпадает с референсом
+`Project-Systems/satella2/satella/agent/gemini_live_transcribe.py:30` — `API_VERSION = "v1beta"`).
+Модель `gemini-transcribe-live-1` работает только через `BidiGenerateContent`
+(WebSocket) — источник: [Live API overview](https://ai.google.dev/gemini-api/docs/live-api),
+таблица «API and transport»; имя ресурса в `setup.model` — формат `models/{model}`
+(источник: [api/live](https://ai.google.dev/api/live), `BidiGenerateContentSetup.model`).
+
+**Ключ в заголовке `x-goog-api-key` (ПОДТВЕРЖДЕНО по докам и SDK; сетевая проверка — Карточка 3).**
+
+- Официальный reference Gemini API документирует аутентификацию заголовком:
+  «To authenticate, pass your API key in the `x-goog-api-key` header»
+  (источник: [Gemini API reference](https://aistudio.google.com/api-reference),
+  секция «Base URL and authentication», где WebSocket-база
+  `wss://generativelanguage.googleapis.com/ws/...` указана в той же таблице).
+- Официальный SDK Google ставит этот заголовок на WebSocket-соединение Live API:
+  в `SetRequestHeadersAsync` для API-ключа выполняется
+  `clientWebSocket.Options.SetRequestHeader("x-goog-api-key", _apiClient.ApiKey)`
+  (источник: [googleapis/dotnet-genai, Live.cs](https://github.com/googleapis/dotnet-genai/blob/main/Google.GenAI/Live.cs));
+  тесты `LiveTest.cs` подтверждают ветку ephemeral token
+  (`Authorization: Token auth_tokens/…`, `x-goog-api-key` при этом отсутствует).
+- Соседний WS-эндпоинт Live Interactions (`/v1beta/interactions/live`) явно
+  принимает «`x-goog-api-key` header or `?auth_token=...`»
+  (источник: [Live Interactions API](https://aistudio.google.com/docs/live-api/live-interactions)).
+- Туториал get-started-websocket использует вариант `?key=YOUR_API_KEY`
+  (источник: [get-started-websocket](https://ai.google.dev/gemini-api/docs/live-api/get-started-websocket),
+  «Authentication») — он работает, но ключ попадает в URL, а `http.WsError.BadUrl`
+  несёт `url: str` (источник: `pkg/http/client/ws_client.blood:88`, v0.0.23) —
+  поэтому SPEC выбрал заголовок.
+- `http.WsClient.connect` принимает `extra_headers: [(str, str)]` (ПОДТВЕРЖДЕНО:
+  сигнатура ниже, раздел 6; `x-goog-api-key` не входит в список зарезервированных
+  handshake-заголовков `ws_is_reserved_header` — `pkg/http/client/ws_client.blood:238-251`).
+  Офлайн- smoke-тест `WsClient handshake carries x-goog-api-key and reaches Open
+  offline` (`src/contract_tests.blood`) подтверждает, что заголовок уходит в
+  upgrade-запрос. Живая проверка сервера с моделью `gemini-transcribe-live-1` —
+  Карточка 3 (в этой карточке живых запросов к Gemini не было).
+
+## 2. Порядок сообщений
+
+**Клиент → сервер (ПОДТВЕРЖДЕНО).**
+
+1. Первое и единственное сообщение — `BidiGenerateContentSetup`
+   («Message to be sent in the first (and only in the first)
+   `BidiGenerateContentClientMessage`»; «Clients should wait for a
+   `BidiGenerateContentSetupComplete` message before sending any additional
+   messages») — источник: [api/live](https://ai.google.dev/api/live),
+   `BidiGenerateContentSetup`.
+2. Сервер отвечает `setupComplete` — пустое сообщение
+   (`BidiGenerateContentSetupComplete`: «Sent in response to a
+   `BidiGenerateContentSetup` message»; без полей) — источник: [api/live](https://ai.google.dev/api/live).
+   Это событие `Ready` в STATE-машине PLAN.md.
+3. После `Ready` — `realtimeInput` с `activityStart`, затем кадры аудио,
+   затем `activityEnd`. `activityStart`/`activityEnd` «can only be sent if
+   automatic (i.e. server-side) activity detection is disabled»
+   — источник: [api/live](https://ai.google.dev/api/live),
+   `BidiGenerateContentRealtimeInput.activityStart/activityEnd`; в нашей
+   конфигурации `realtimeInputConfig.automaticActivityDetection.disabled=true`
+   (`AutomaticActivityDetection.disabled`: «If disabled, the client must send
+   activity signals» — тот же источник), что повторяет референс
+   `gemini_live_transcribe.py:194-196`
+   (`RealtimeInputConfig(automatic_activity_detection=AutomaticActivityDetection(disabled=True))`).
+
+**Сервер → клиент:** `setupComplete` → в записи: `serverContent`
+(`interimInputTranscription`, `inputTranscription`, `generationComplete`,
+`turnComplete`), после `activityEnd` — финализация (`turnComplete`/
+`generationComplete`), либо `goAway` перед разрывом
+(`GoAway.timeLeft`: «remaining time before the connection will be terminated
+as ABORTED») — источники: [api/live](https://ai.google.dev/api/live),
+`BidiGenerateContentServerMessage`, `GoAway`.
+Референс сателлы заканчивает сессию на `generation_complete or turn_complete`
+(`gemini_live_transcribe.py:235-237`) с таймаутом финализации 45 с
+(`:41`, `:287`).
+
+## 3. Поля raw-WS JSON (camelCase)
+
+**Клиентские сообщения (ПОДТВЕРЖДЕНО, источник: [api/live](https://ai.google.dev/api/live)
+и [get-started-websocket](https://ai.google.dev/gemini-api/docs/live-api/get-started-websocket)):**
+
+| Поле | Форма | Подтверждение |
+|---|---|---|
+| `setup.model` | `str`, обязателен, `models/{model}` | api/live, `BidiGenerateContentSetup.model` («required string», формат `models/{model}`) |
+| `setup.generationConfig.responseModalities` | `["TEXT"]` | get-started-websocket и live-transcribe примеры: `{"generationConfig": {"responseModalities": ["TEXT"]}}`; для live-транскрипции — TEXT ([live-transcribe](https://ai.google.dev/gemini-api/docs/live-api/live-transcribe), таблица «Response modality») |
+| `setup.inputAudioTranscription` | объект `AudioTranscriptionConfig` | api/live, `BidiGenerateContentSetup.inputAudioTranscription` («If set, enables transcription of voice input») |
+| `setup.inputAudioTranscription.mode` | `"SMART"` \| `"VERBATIM"` | api/live, `AudioTranscriptionConfig.mode`; по умолчанию `VERBATIM`; `SMART` — disfluency removal + formatting |
+| `setup.inputAudioTranscription.languageCodes` | `string[]`, пусто = автодетект | api/live, `AudioTranscriptionConfig.languageCodes`; live-transcribe: `language_codes: []` — automatic detection |
+| `setup.realtimeInputConfig.automaticActivityDetection.disabled` | `bool` | api/live, `RealtimeInputConfig` + `AutomaticActivityDetection.disabled` |
+| `realtimeInput.audio` | `Blob { data: base64-str, mimeType: str }` | api/live, `BidiGenerateContentRealtimeInput.audio`; форма в примере get-started-websocket («Send audio»): `{"realtimeInput": {"audio": {"data": <base64>, "mimeType": "audio/pcm;rate=16000"}}}`; raw 16-bit PCM 16 kHz LE — тот же пример и [live-api technical specifications](https://ai.google.dev/gemini-api/docs/live-api) («Audio (raw 16-bit PCM, 16 kHz, little-endian)») |
+| `realtimeInput.activityStart` | пустой объект `ActivityStart` | api/live, `BidiGenerateContentRealtimeInput.activityStart` |
+| `realtimeInput.activityEnd` | пустой объект `ActivityEnd` | api/live, `BidiGenerateContentRealtimeInput.activityEnd` |
+
+Поля `mediaChunks` (deprecated), `audioStreamEnd`, `video`, `text` в `realtimeInput`
+существуют, но в нашей конфигурации не используются
+(источник: api/live, `BidiGenerateContentRealtimeInput`; `audioStreamEnd` —
+«only be sent when automatic activity detection is enabled», у нас disabled).
+
+**Серверные сообщения (ПОДТВЕРЖДЕНО, источник: [api/live](https://ai.google.dev/api/live)):**
+
+| Поле | Форма | Подтверждение |
+|---|---|---|
+| `setupComplete` | пустой объект | `BidiGenerateContentServerMessage.setupComplete` + `BidiGenerateContentSetupComplete` (без полей) |
+| `serverContent.interimInputTranscription` | `BidiGenerateContentTranscription` | api/live: «Low latency transcription updated while the user is speaking. This field is subject to frequent updates» |
+| `serverContent.inputTranscription` | `BidiGenerateContentTranscription` | api/live: «Input audio transcription. The transcription is sent independently of the other server messages and there is no guaranteed ordering» |
+| `BidiGenerateContentTranscription.text` | `string` | api/live, `BidiGenerateContentTranscription`; в SMART при voice-edit «`text` is unset (treat as `""`)» — [live-transcribe](https://ai.google.dev/gemini-api/docs/live-api/live-transcribe), «Server response fields» |
+| `serverContent.generationComplete` | `bool` | api/live: «If true, indicates that the model is done generating» |
+| `serverContent.turnComplete` | `bool` | api/live: «If true, indicates that the model has completed its turn» |
+| `serverContent.interrupted` | `bool` | api/live (прерывание генерации) |
+| `serverContent.waitingForInput` | `bool` | api/live (модель ждёт ввода) |
+| `goAway` | `{ timeLeft: string }` | api/live, `GoAway` |
+| Прочие поля server message | `toolCall`, `toolCallCancellation`, `sessionResumptionUpdate`, `usageMetadata`, `voiceActivity` | api/live, `BidiGenerateContentServerMessage` — в нашей задаче не используются |
+
+**Транспорт серверных сообщений: binary-кадры, не text (ПОДТВЕРЖДЕНО).**
+Живой smoke 2026-12-26 (raw-дамп первого серверного кадра после 101):
+`130 26 123 10 32 32 34 115 101 116 117 112 67 111 109 112 108 101 116 101 34 58 32 123 125 10 125 10`
+= FIN=1, opcode **0x2 (binary)**, payload 26 B — pretty-print JSON
+`{\n  "setupComplete": {}\n}\n`. Вывод: Google Live доставляет JSON-сообщения
+сервера **бинарными WS-кадрами**, поэтому `LiveTranscriber.feed` разбирает
+`WsMessage.Binary` тем же парсером, что и `Text`
+(источник: живой smoke, дамп в `.context/card3-report.md`; до фикса бинарные
+кадры игнорировались → `setupComplete` не обрабатывался, сессия висела в
+CONNECTING ~8 с и обрывалась).
+
+**Семантика SMART/VERBATIM (ПОДТВЕРЖДЕНО).**
+`input_transcription` в `VERBATIM` — авторитетный транскрипт текущего сегмента
+(клиент конкатенирует); в `SMART` — кумулятивный очищенный транскрипт всей сессии
+(клиент **замещает** буфер); `interim_input_transcription` в `SMART` идёт дословно
+и буфер документа не перезаписывает — источник:
+[live-transcribe](https://ai.google.dev/gemini-api/docs/live-api/live-transcribe),
+секции «Interim and finalized transcriptions» и «Server response fields».
+Референс: `gemini_live_transcribe.py:225-234` (`mode == "SMART"` → замещение,
+иначе конкатенация; `text or ""`).
+
+## 4. Inactivity-таймаут и лимиты сессии
+
+**Inactivity 120 с (ПОДТВЕРЖДЕНО).**
+«If no post-setup client messages (or active model turn output after client
+input) occur for 120 seconds, the server closes the WebSocket with code `1008`
+(`409 ABORTED`) and **no** `GoAway` message. Protocol-level WebSocket Ping/Pong
+frames do not reset this timer.»
+Источники: [api/live](https://ai.google.dev/api/live), секция
+«WebSocket close codes and inactivity timeout» (таблица кодов + Note);
+[get-started-websocket](https://ai.google.dev/gemini-api/docs/live-api/get-started-websocket),
+Warning-блок «120-second client inactivity timeout».
+Следствие для проекта (решение SPEC §6, не факт Google): keepalive — кадр тишины
+3200 B нулей каждые 60 с при паузе PCM; WS Ping/Pong `WsClient`
+(`auto_pong: true` по умолчанию, `pkg/http/client/ws_client.blood:141-143`)
+серверный таймер не сбрасывает.
+
+**Лимит сессии (ПОДТВЕРЖДЕНО).**
+«Live transcription sessions support continuous streaming for up to 10 minutes»
+— источник: [live-transcribe](https://ai.google.dev/gemini-api/docs/live-api/live-transcribe),
+«Limitations». Проектный потолок 9 минут / 17 280 000 байт PCM (5400 кадров по
+3200 B) — расчёт `gemini_live_transcribe.py:36-37` и SPEC §6.
+
+**Возобновление сессии:** `sessionResumption`/`sessionResumptionUpdate` существуют
+(api/live), но в v1 не используются (SPEC §5: ротация >9 мин — non-goal).
+
+## 5. Close-коды Live API
+
+Таблица соответствия (ПОДТВЕРЖДЕНО, источник: [api/live](https://ai.google.dev/api/live),
+«WebSocket close codes and inactivity timeout»):
+
+| Код | Значение | Типичные причины |
+|---|---|---|
+| `1000` | Normal Closure | нормальное закрытие клиента или чистый финал сервера |
+| `1006` | Abnormal Closure | обрыв транспорта без close-кадра |
+| `1007` | Invalid Frame Payload Data | невалидный JSON/setup-параметр |
+| `1008` | Policy Violation | **inactivity 120 с** (`409 ABORTED`, без `GoAway`), ключ/квота, дубль resumption-handle |
+| `1011` | Internal Error | лимит длительности сессии, `429/5xx` |
+
+Маппер ошибок проекта (SPEC §4) обязан исключать `1008`-причины из «пустого
+финаля» и не логировать URL с ключом (см. раздел 1 про `BadUrl`).
+
+## 6. Сигнатуры Blood (v0.0.23)
+
+Источник сигнатур: `blood map --sig` по v0.0.23-стору (выполнено в корне
+проекта, вывод сохранён и сверен с исходниками dev-ветви
+`anomalyco/blood@ce7b7a9`; сигнатуры `WsClient.connect`/`receive`/`send_text_into`
+в выводе `blood map` и в исходнике совпадают). Все строки кода —
+относительно корня репозитория.
+
+### 6.1 `http.WsClient` — pure sans-I/O (ПОДТВЕРЖДЕНО)
+
+```text
+pub fn WsClient.connect(host: str, target: str, nonce: [u8; 16],
+    extra_headers: [(str, str)], protocol: Option<str>, config: WsClientConfig,
+) -> WsClient fails { WsError }
+pub fn WsClient.connect_into(host: str, target: str, nonce: [u8; 16],
+    extra_headers: [(str, str)], protocol: Option<str>, config: WsClientConfig,
+    mut scratch: std.bytes.Bytes,
+) -> WsClient fails { WsError }
+pub fn WsClient.receive(mut c: WsClient, data: [u8], mut events: Vec<WsEvent>) fails { WsError }
+pub fn WsClient.send_text_into(c: WsClient, text: str, mask: [u8; 4],
+    mut scratch: std.bytes.Bytes) fails { WsError }
+pub fn WsClient.send_text(mut c: WsClient, text: str, mask: [u8; 4]) fails { WsError }
+pub fn WsClient.send_binary(mut c: WsClient, data: [u8], mask: [u8; 4]) fails { WsError }
+pub fn WsClient.send_ping(mut c: WsClient, data: [u8], mask: [u8; 4]) fails { WsError }
+pub fn WsClient.send_pong(mut c: WsClient, data: [u8], mask: [u8; 4]) fails { WsError }
+pub fn WsClient.has_tx(c: WsClient) -> bool
+pub fn WsClient.tx_view(c: WsClient) -> [u8]
+pub fn WsClient.consume_tx(mut c: WsClient, n: u64)
+pub fn WsClient.push_unsent_tx(mut c: WsClient, tail: [u8])
+pub fn WsClient.has_pending_reply(c: WsClient) -> bool
+pub fn WsClient.encode_next_reply(mut c: WsClient, mask: [u8; 4]) -> bool
+pub fn WsClient.on_eof(mut c: WsClient, mut events: Vec<WsEvent>)
+pub fn WsClient.close(mut c: WsClient, close: WsClose, mask: [u8; 4]) fails { WsError }
+pub fn WsClient.close_into(mut c: WsClient, close: WsClose, mask: [u8; 4],
+    mut scratch: std.bytes.Bytes) fails { WsError }
+pub fn WsClient.phase(c: WsClient) -> WsPhase
+pub fn WsClient.closed() -> WsClient
+pub fn http.websocket_accept_key(client_key: str) -> str
+```
+
+Источники: `pkg/http/client/ws_client.blood` (connect:688, connect_into:592,
+receive:1136, send_text_into:1182, tx_view:721, consume_tx:727, has_tx:716,
+has_pending_reply:750, encode_next_reply:757, on_eof:1264, close:1244,
+phase:703), `pkg/http/websocket.blood:44`; `blood map --sig 'http.WsClient.*'`.
+
+Типы (источник: `pkg/http/client/ws_client.blood`):
+
+- `WsClientConfig { max_frame_bytes: u64 = 1_048_576, max_message_bytes: u64 = 4_194_304, max_header_bytes: u64 = 16_384, auto_pong: bool = true }` (:133-144).
+- `WsError` (:87-102): `BadUrl { url }`, `BadHeader { why }` (без URL — подтверждает решение SPEC про заголовок), `BadUpgrade { status, why }`, `BadAcceptKey`, `HeaderTooLarge`, `MaskedServerFrame`, `FragmentedControl`, `ControlTooLarge`, `UnexpectedContinuation`, `InterleavedDataFrame`, `InvalidUtf8`, `TooLarge`, `MalformedFrame`, `InvalidState`.
+- `WsEvent` (:123-129): `Opened { protocol: Option<str> }`, `Message(WsMessage)`, `Ping(Vec<u8>)`, `Pong(Vec<u8>)`, `Closed(WsClosed)`.
+- `WsPhase` (:106-111): `Handshaking | Open | Closing | Closed`.
+- `WsClose` (:47-50): `NoStatus | Status { code: u16, reason: str }`; `WsClosed` (:80-83): `Clean(WsClose) | Abnormal`.
+- `WsMessage` (:116-119): `Text(str) | Binary(Vec<u8>)`.
+
+Поведение `connect` (источник: `ws_client.blood:585-699`): валидирует host/target/protocol/каждый extra header до записи байтов; `nonce` — «must come from a cryptographic RNG on live connections (RFC 6455 §4.1)»; пишет GET-upgrade в `tx`/`scratch`; reserved-заголовки (`Host`, `Upgrade`, `Connection`, `Content-Length`, `Transfer-Encoding`, `Sec-WebSocket-*`) отверваются `BadHeader` (:624-626, :238-251).
+`nonce` для демона: `std.sys.Random.bytes(n) -> Vec<u8> fails { std.os.Errno }`
+(`std/rand.blood:6-9`, `Random.Live` = getentropy; `blood show std.sys.Random`).
+
+### 6.2 `http.Socket` — линейный сокет со своим Poller (ПОДТВЕРЖДЕНО)
+
+```text
+pub struct Socket { ... }                                  // h1/socket.blood:522
+pub fn Socket.from_fd(move fd: std.os.Fd) -> Socket
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }        // :536
+pub fn Socket.from_tls(move stream: tls.io.Stream) -> Socket
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }        // :544
+pub fn Socket.handshake(move hs: tls.io.Handshake, deadline: u64) -> Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error }                                  // :558
+pub fn Socket.read(mut s: Socket, mut dst: std.bytes.Bytes, max_bytes: u64,
+    deadline: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error }                                  // :661
+pub fn Socket.write_all(mut s: Socket, data: [u8], deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, tls.Error }                                  // :764
+pub fn Socket.close(move s: Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock }  // :789
+pub fn Socket.close_before(move s: Socket, until: u64) ...                // :795
+```
+
+Ключевой факт для poll-цикла: `from_fd`/`from_tls` «registers it on a **fresh**
+`std.sys.Poller`» (комментарии :534-535, :542-543) — каждый `http.Socket` несёт
+собственную очередь, поэтому один общий poll-цикл демона строится на
+sans-I/O `WsClient` + `tls.io` напрямую, без `http.Socket`/`WsConn`.
+Deadlines — абсолютные монотонные ns от `std.sys.Clock.now()`.
+`blood map --sig 'http.Socket.*'` — те же сигнатуры.
+
+### 6.3 `http.Tls` — сервис TLS-транспорта (ПОДТВЕРЖДЕНО)
+
+```text
+pub service http.Tls {                                       // tls_service.blood:95
+    fn connect(fd_raw_or_token: u64, config: TlsConnectConfig) -> TlsOpened from {} fails { ClientError }
+    fn connect_start(fd_raw_or_token: u64, config: TlsConnectConfig) -> TlsStream from {} fails { ClientError }
+    fn handshake_within(s: TlsStream, timeout_ns: Option<u64>) -> Option<TlsAlpn> fails { ClientError }
+    fn read_within(s: TlsStream, max_bytes: u64, timeout_ns: Option<u64>) -> Option<Vec<u8>> from {} fails { ClientError }
+    fn write_some_within(s: TlsStream, data: [u8], timeout_ns: Option<u64>) -> Option<u64> fails { ClientError }
+    fn peer_info(s: TlsStream) -> TlsPeerInfo fails { ClientError }
+    fn close(move s: TlsStream);
+}
+pub struct TlsConnectConfig {                                // tls_service.blood:59-64
+    pub server_name: str
+    pub alpn_h2: bool
+    pub timeout_ms: u64 = 0                                  // 0 = default provider
+}
+pub fn http.Tls.read(s: TlsStream, max_bytes: u64) -> Vec<u8> needs { http.Tls } fails { ClientError }   // :137
+pub fn http.Tls.write_some(s: TlsStream, data: [u8]) -> u64 needs { http.Tls } fails { ClientError }      // :150
+```
+
+`http.TlsNone` — omit native TLS (`pkg/http/README.md:206`).
+Предупреждение pre-alpha: «The Blood TLS and cryptography used by `pkg/http` are
+early pre-alpha and unaudited. Do not use them in production. Their APIs will
+change. WebSocket handshakes use `std.crypto` even without TLS»
+(`pkg/http/README.md:3-6`; дубль в шапке `pkg/http/package.blood`).
+`blood map --sig 'http.Tls.*'` — те же сигнатуры.
+
+### 6.4 `pkg/tls/io` — неблокирующий TLS поверх fd (ПОДТВЕРЖДЕНО)
+
+```text
+pub struct Handshake { ... }                                 // io/stream.blood:20
+pub struct Stream { ... }                                    // io/stream.blood:26
+pub fn Handshake.client(move cfg: tls.ClientConfig, move fd: std.os.Fd,
+    seed: [u8; 32], now: std.time.Timestamp, now_ms: u64, timeout_ms: u64) -> Handshake   // :92
+pub fn Handshake.borrow_fd(h: Handshake) -> std.os.BorrowedFd                            // :105
+pub fn Handshake.drive(move state: Handshake, now_ms: u64) -> Drive
+    needs { std.sys.Net } fails { HandshakeError }                                        // :167
+pub fn Handshake.close(move hs: Handshake) needs { std.sys.Net }                         // :158
+pub fn Stream.borrow_fd(s: Stream) -> std.os.BorrowedFd                                   // :106
+pub fn Stream.read(move s: Stream, mut plain: std.bytes.Bytes) -> (Stream, Flow)
+    needs { std.sys.Net }                                                                 // :276
+pub fn Stream.write(move s: Stream, plain: [u8]) -> (Stream, Flow)
+    needs { std.sys.Net }                                                                 // :350
+pub fn Stream.flush(mut s: Stream) -> Flush needs { std.sys.Net }                        // :385
+pub fn Stream.shutdown_write(move s: Stream) -> Shutdown needs { std.sys.Net }           // :481
+pub fn Stream.into_fd(move s: Stream) -> std.os.Fd                                        // :493
+pub fn Stream.close(move s: Stream) needs { std.sys.Net }                                // :502
+pub fn Stream.wants_write(s: Stream) -> bool                                              // :136
+pub fn Stream.pending_write(s: Stream) -> u64                                             // :139
+pub fn Stream.needs_recv(s: Stream) -> bool                                               // :149
+pub enum Flow { Moved { n: u64 }, Blocked, Ended, Failed { error: tls.Error } }           // io/wire.blood:9
+pub enum Flush { Done, Pending, Failed { error: tls.Error } }                            // io/wire.blood:12
+```
+
+Шапка файла: «EARLY PRE-ALPHA and UNAUDITED. Do not use in production»
+(`pkg/tls/io/stream.blood:1-3`). `tls.ClientConfig { server_name, roots: TrustStore,
+alpn: Vec<str>, sig_schemes }` (`pkg/tls/types.blood:945-955`).
+`blood map --sig 'tls.io.Stream.*'`, `blood map --sig 'tls.io.Handshake.*'` — те же сигнатуры.
+
+### 6.5 `std.sys.Poller` / `std.sys.Poll` — одна очередь на много fd (ПОДТВЕРЖДЕНО)
+
+```text
+pub shareable service std.sys.Poll default std.sys.Poll.Live {   // sys/poll.blood:508
+    fn open() -> std.sys.Poller fails { std.sys.IoError }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token,
+        interest: std.sys.Interest) fails { std.sys.IoError }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token,
+        interest: std.sys.Interest) fails { std.sys.IoError }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>,
+        timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError }
+    fn batch_capacity() -> u64
+}
+pub fn std.sys.Poll.register_fd(mut p: std.sys.Poller, fd: std.os.BorrowedFd,
+    token: std.sys.Token, interest: std.sys.Interest)
+    needs { std.sys.Poll } fails { std.sys.IoError }              // :548
+pub fn std.sys.Poll.modify_fd(...)                                // :555
+pub fn std.sys.Poll.deregister_fd(...)                            // :562
+pub fn std.sys.Poll.wait_timers(mut p: std.sys.Poller,
+    mut timers: std.sys.TimerHeap, mut out: Vec<std.sys.PollEvent>,
+    timeout_ns: Option<u64>) -> u64
+    needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } // sys/timer_heap.blood
+```
+
+Факты: Linux — `epoll_create1`/`epoll_ctl`/`epoll_pwait2` (sys/poll.blood:1-13);
+регистрация принимает любой `i32` fd и `BorrowedFd` (`register_fd`), событие
+несёт токен вызывающего (:511-514, :166-172); `Interest.of(.Readable).with(.Writable)`
+(:76-83); `timeout_ns: Option<u64>` — ns, `None` — без таймаута (:524-528);
+таймеры — `std.sys.TimerHeap` в том же `wait_timers`.
+`blood map --sig 'std.sys.Poll.*'` — те же сигнатуры.
+
+### 6.6 `std.sys.Unix` — Unix-сокеты (ПОДТВЕРЖДЕНО)
+
+```text
+pub service std.sys.Unix default std.sys.Unix.Live {           // sys/unix.blood:18
+    fn listen(path: str, backlog: i32) -> std.os.Fd from {} fails { std.sys.IoError }
+    fn listen_with_mode(path: str, backlog: i32, mode: u32) -> std.os.Fd from {} fails { std.sys.IoError }
+    fn connect(path: str) -> std.os.Fd from {} fails { std.sys.IoError }
+    fn accept(listener: std.os.Fd) -> std.os.Fd from {} fails { std.sys.IoError }
+    fn pair() -> (std.os.Fd, std.os.Fd) from {} fails { std.sys.IoError }
+    fn pair_nonblocking() -> (std.os.Fd, std.os.Fd) from {} fails { std.sys.IoError }
+    fn peer(fd: std.os.Fd) -> std.os.UnixPeer fails { std.sys.IoError }
+}
+```
+
+Факты: «Never unlinks: an existing entry fails `EADDRINUSE`, and the caller
+removes `path` once the listener is closed» (:19-21) — подтверждает план
+stale-unlink перед bind (SPEC §7); `listen_with_mode` publishes exact POSIX
+permissions «`mode & 0o777`, independent of the process `umask`» (:22-26) —
+для сокета 0600; ошибки: `NotFound`/`Denied`/`ECONNREFUSED` (:27-29);
+`pair_nonblocking` — `O_NONBLOCK` с обеих сторон (:34-36).
+`blood map --sig 'std.sys.Unix.*'` — слой `std.sys.Unix.Live` (методы сервиса
+в `blood map` не перечисляются; сигнатуры взяты из исходника выше).
+
+### 6.7 `std.sys.Net` — TCP (ПОДТВЕРЖДЕНО)
+
+```text
+pub shareable service std.sys.Net default std.sys.Net.Live {  // sys/net.blood:53
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd from {} fails { std.sys.IoError }
+    fn accept(listener: std.os.Fd) -> std.os.Fd from {} fails { std.sys.IoError }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd from {} fails { std.sys.IoError }
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd from {} fails { std.sys.IoError }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart from {} fails { std.sys.IoError }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError }  // :120
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError }                                                 // :122
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError }                                                 // :124
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError }
+}
+```
+
+Свободная функция `std.sys.Net.recv(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64
+needs { std.sys.Net } fails { std.sys.IoError }` (:181) — обёртка над `recv_upto`
+с потолком `std.sys.READ_SPARE`; `blood map` показывает именно её.
+`connect` возвращает blocking-сокет с `TCP_NODELAY` (:74-77); `connect_start` —
+неблокирующий dial (`InProgress` → `connect_finish` после writable, :79-86);
+`set_nonblocking` переключает `O_NONBLOCK` (:87-89). Это путь демона к
+`wss://`: `connect_start` → poll на writable → `connect_finish` → `set_nonblocking(true)`
+→ `tls.io.Handshake.client` на том же fd.
+`blood map --sig 'std.sys.Net.*'` — `recv`, `close_quiet`, `sendfile`, слой `Net.Live`.
+
+### 6.8 `std.sys.spawn_io` — дочерний процесс с пайпами (ПОДТВЕРЖДЕНО)
+
+```text
+pub fn std.sys.spawn_io(cmd: std.sys.Command, options: std.sys.SpawnOptions)
+    -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError }
+                                                  // sys/process/capture.blood:412
+pub fn std.sys.SpawnOptions.piped() -> std.sys.SpawnOptions   // :386-396
+    // stdin: Pipe, stdout/stderr: Stream.Capture, own_group: true, reset_sigpipe: true
+```
+
+`IoChild` — структурно линейный (docs :359-367, struct :368): потребляется через
+`close`/`close_exit`/`wait`/`abort`/`abort_if_cancelled`/`detach`; все parent-пайпы
+`FD_CLOEXEC` + non-blocking (:402-403); при `StdinMode.Pipe` — scoped
+`SigpipeGuard`, обрыв пишет `IoKind.BrokenPipe` вместо `SIGPIPE` (:406-408);
+`options.detached = true` + `detach` — ребёнок переживает лаунчера (:399-400).
+`blood map --sig 'std.sys.spawn_io'` — та же сигнатура.
+Применение (Карточка 4): `wl-copy` через stdin без захвата stdout/stderr.
+
+### 6.9 `extern service` + FFI (ПОДТВЕРЖДЕНО, smoke-тест пройден)
+
+Синтаксис (источник: `docs/guide/ffi.md`, сверен с `blood guide ffi` v0.0.23):
+
+```text
+extern service Name { fn op(p: T) -> R = "c_symbol"; }
+```
+
+- Манифест: `ffi: Ffi { symbols: [...], linux: Link { libs: [...] } }` — точные
+  имена или хвостовой `*`; `Ffi.{common,macos,linux,windows}`, `Link` с
+  `c_sources/include_dirs/c_flags/libs/lib_dirs/frameworks/ld_flags`.
+- `x: [T]`/`mut x: [T]` → `(ptr, size_t)`; `@ptr x: [T]` → плоский `T *`;
+  out-параметр `mut x: Option<Ptr<T>>` → C `T **` (образец:
+  `std/sys/net.blood:313` `getifaddrs(mut ifap: Option<std.ffi.Ptr<u8>>)`).
+- `std.ffi.CStr` — `const char *`, литерал `c"..."` статический;
+  `from_str`/`from_bytes` требуют `std.mem.Arena`. Арена-копия просрочен,
+  когда выходит область `provide { Arena }`: создание и FFI-вызов должны
+  жить в одной области (образец `std/sys/dns.blood:340`). Ловушка Карточки 2:
+  `snd_pcm_open` на просроченном указателе → SIGSEGV; исправлено переносом
+  вызова внутрь `provide { std.mem.Arena }` (`src/mic.blood` open_capture).
+- `std.ffi.{Ptr, MutPtr}` — `@derive(Copy) { priv addr: u64 }`
+  (`std/ffi/ptr.blood:24-30`); `from_raw`/`read`/`write`/арифметика требуют
+  `std.Unsafe`; `raw`/`null`/`is_null` — нет.
+- `fails { std.os.Errno }`: отрицательный результат fails с errno.
+- Вызов: `provide { Name } { Name.op(...) }` (образец:
+  `std/sys/net.blood:325`, `std/sys/sys_ops_tests.blood:264,272`).
+
+Наш минимальный сервис (`src/alsa.blood`, компилируется и выполняется):
+
+```text
+priv extern service Alsa {
+    fn snd_pcm_open(mut pcm: Option<std.ffi.MutPtr<u8>>, name: std.ffi.CStr,
+        stream: i32, mode: i32) -> i32 fails { std.os.Errno } = "snd_pcm_open";
+    fn snd_pcm_close(pcm: std.ffi.MutPtr<u8>) -> i32 fails { std.os.Errno } = "snd_pcm_close";
+}
+```
+
+C-подписи (источник: `/usr/include/alsa/pcm.h` на этой машине):
+`int snd_pcm_open(snd_pcm_t **pcm, const char *name, snd_pcm_stream_t stream, int mode)`
+(pcm.h:528-529); `snd_pcm_stream_t`:
+`SND_PCM_STREAM_PLAYBACK = 0`, `SND_PCM_STREAM_CAPTURE = 1` (pcm.h:105-110);
+`SND_PCM_FORMAT_S16_LE = 2` (pcm.h:131-137: UNKNOWN=-1, S8=0, U8=1, S16_LE=2);
+`SND_PCM_NONBLOCK = 0x1` (pcm.h:405);
+`libasound.so.2` — `/usr/lib/libasound.so.2` (ldconfig).
+Гипотеза «extern service к libasound.so.2 работает без C-обёртки» —
+**ПОДТВЕРЖДЕНО**: тест `snd_pcm_open opens the default capture device`
+(`src/alsa_tests.blood`) выполнил `snd_pcm_open("default", CAPTURE, 0) == 0`
+и `snd_pcm_close(handle) == 0`, `blood test` exit 0.
+
+### 6.10 Вспомогательные std-сигнатуры (ПОДТВЕРЖДЕНО)
+
+- Base64 PCM-кадров: `std.enc.base64_str(bs: [u8], alphabet: std.enc.Base64) -> str`,
+  `std.enc.push_base64(mut s: str, bytes: [u8], len: u64, alphabet)`,
+  `std.enc.base64_encode_into(bytes, alphabet, mut out) -> u64`
+  (`std/enc/base64.blood:355-447`; алфавиты `Standard/StandardNoPad/Url/UrlNoPad`,
+  `std/enc.blood:4-14`). Base64 используется и внутри `WsClient` для nonce/accept
+  (`pkg/http/websocket.blood:29-36`).
+- JSON-парсинг ответов: `std.json.Cursor.new(src: [u8]) -> Cursor`,
+  `.field(key) -> Cursor fails { Bad }`, `.index(i) -> Cursor fails { Bad }`,
+  `.as_str() -> str fails { Bad }`, `.as_bool() -> bool fails { Bad }`,
+  `.kind() -> Kind fails { Bad }`, `.raw() -> [u8] fails { Bad }`
+  (`std/json/cursor.blood:550,907,1057,840,694,570,619`);
+  `std.json.decode<T>(text) -> T fails { Bad }`, `std.json.encode<T>(x) -> str`
+  (`std/json.blood:1144,1219`).
+- SHA-1 (внутреннее дело `WsClient`; для собственного nonce не нужен):
+  `std.crypto.sha1(data: [u8]) -> [u8; 20]` (`std/crypto/sha1.blood:549`),
+  `Sha1.new/update/finish_into` (`std/crypto/sha1.blood:337-477`).
+- Таймеры в том же poll-цикле: `std.sys.Poll.wait_timers` (раздел 6.5).
+
+## 7. Один poll-цикл: WS + TLS + ALSA + Unix-сокет
+
+**Составляющие (ПОДТВЕРЖДЕНО, уровень API + офлайн-тест):**
+
+1. `WsClient` — pure sans-I/O: вызывающий сам скармливает байты
+   (`receive`), сам качает исходящее (`has_tx`/`tx_view`/`consume_tx`), сам
+   маскирует control-ответы (`has_pending_reply`/`encode_next_reply`), сам зовёт
+   `on_eof` на обрыве транспорта (`pkg/http/client/ws_client.blood:192-196`).
+   Никакого собственного сокета/потока/таймера — значит, его байты и буферы
+   живут в цикле демона.
+2. `pkg/tls/io` — неблокирующий: `Stream.read/write` возвращают
+   `(Stream, Flow)` с `Flow.Blocked` при not-ready (`pkg/tls/io/wire.blood:9`,
+   `io/stream.blood:276,350`); fd отдаётся наружу через `Stream.borrow_fd` /
+   `Handshake.borrow_fd` → `std.os.BorrowedFd` (`io/stream.blood:105-106`).
+3. `std.sys.Poll` — одна очередь на все fd демона: `register/register_fd`
+   принимают любой `i32`/`BorrowedFd` с токеном вызывающего
+   (`std/sys/poll.blood:511-514,548-550`); `wait` с `timeout_ns` и `wait_timers`
+   для keepalive/финализации в той же очереди (:524-528, timer_heap.blood).
+4. ALSA даёт poll-descriptors через `snd_pcm_poll_descriptors` (C API
+   libasound; Карточка 2) — fd регистрируется в тот же `Poller`.
+5. Unix-сокет toggла — `std.sys.Unix.listen/accept` + `std.sys.Net.set_nonblocking`
+   → fd в тот же `Poller`.
+
+Итог: все четыре источника событий (WS-plaintext через TLS-fd, ALSA-fd,
+Unix-fd, таймеры) обслуживаются одним `std.sys.Poll` с токенами; `WsClient` и
+`tls.io` не создают своих очередей **в этом пути**. Ограничение пути: не
+брать `http.Socket`/`http.WsConn` — каждый `Socket` заводит собственный
+`Poller` (раздел 6.2), а `WsConn` структурно линеен и потребляется
+`close`/`abort` (`pkg/http/client/ws_client.blood:1518-1519,1553`) —
+это и есть причина отклонения `WsConn.connect` из PLAN.
+
+**Офлайн-доказательство (ПОДТВЕРЖДЕНО, тест пройден):**
+`src/contract_tests.blood` — `WsClient.connect` с `extra_headers` → upgrade-запрос
+с `x-goog-api-key` → синтетический `101 Switching Protocols` с корректным
+`Sec-WebSocket-Accept` (SHA-1+base64 от nonce, `http.websocket_accept_key`) →
+`WsEvent.Opened`, фаза `Open` → `send_text_into(setup_frame, mask, scratch)`
+→ маскированный text-кадр в scratch-буфере. Сеть не использовалась.
+
+**Что осталось живым контролем (не ГИПОТЕЗЫ, а границы карточки 1):**
+сборка одного цикла с реальными ALSA-fd и TLS-хендшейксом — Карточка 4
+(таблица переходов и poll-цикл `daemon`); все составляющие API подтверждены здесь.
+
+## 8. Smoke-итог карточки 1
+
+| Проверка | Команда | Результат |
+|---|---|---|
+| Версия Blood | `blood --version` | `blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)`, exit 0 |
+| Установка | `sh install.sh --version 0.0.23` | exit 0; SHA-256 сверен внутри install.sh из GitHub Release (fail-closed до распаковки) |
+| Каркас | `blood check && blood lint && blood test` | `ok: check` / `ok: 0 lint findings` / `executed=3 passed=3 failed=0`, exit 0 |
+| Сборка setup-кадра | `blood test src/contract_tests.blood` | passed, exit 0 |
+| WsClient offline | тот же прогон | passed (extra_headers → 101 → Open → masked frame), exit 0 |
+| extern service ALSA | `blood test src/alsa_tests.blood` | `snd_pcm_open("default", CAPTURE, 0) == 0`, `snd_pcm_close == 0`, exit 0 |
+
+Зависимости: `http`, `tui`, `audio` (плюс 9 транзитивных, `package.lock`:
+12 verified dependencies). Системная зависимость, добавленная вне плана карточки:
+`clang` 23.1.5 (pacman) — Blood v0.0.23 требует Clang 16+ для нативного
+движка тестов (`blood test` refused без него: «could not start clang …
+Blood requires Clang 16+»). Причина: без компилятора `blood test` не выполняет
+ни один тест.
+
+## 9. Открытые пункты (после карточки 1)
+
+| Пункт | Статус | Где закрывается |
+|---|---|---|
+| Живое принятие `x-goog-api-key` сервером с моделью `gemini-transcribe-live-1` | документировано (раздел 1) + поведение SDK; сетевой проверки в этой карточке не было (живых запросов к Gemini не выполнялось) | Карточка 3 (живой smoke) |
+| `snd_pcm_poll_descriptors`/`snd_pcm_set_params` 16 kHz s16le mono на ALSA `default` (PipeWire/pulse) | C-заголовки есть (ПОДТВЕРЖДЕНО); поведение устройства — открыто | Карточка 2 |
+| Сборка poll-цикла с реальными fd и таймерами | составляющие API подтверждены (раздел 7); живая сборка — Карточка 4 | Карточка 4 |
+| Поведение `wl-copy`/`wtype`/Hyprland IPC из `systemd --user` | открыто по ревью (отчёт №3, допущения 4-5) | Карточка 4 |
+
+## 9. Карточка 4: демон, хоткей, UI-протокол, доставка, трей
+
+Все факты ниже — `ПОДТВЕРЖДЕНО` живым прогоном на этой машине
+(2026-12-27); источник каждого факта указан в скобках.
+
+### 9.1 Запуск и хоткей
+
+- Демон — systemd user service `deploy/blood-dictation.service`
+  (`EnvironmentFile=%h/.config/systemd/user/blood-dictation.env`, 0600,
+  `PassEnvironment=WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE XDG_RUNTIME_DIR`,
+  `Restart=on-failure`; `systemctl --user is-active` = active). Ключ
+  `GEMINI_API_KEY` читается только из env-файла, в журнал не попадает
+  (источник: `deploy/blood-dictation.service`, `.context/card4-report.md`,
+  `journalctl --user -u blood-dictation`).
+- Хоткей — **CTRL+SPACE** (решение пользователя, отменяет SUPER+SPACE из SPEC;
+  SUPER+SPACE возвращён Omarchy menu): `~/.config/hypr/bindings.lua:96`
+  `o.rebind("CTRL + SPACE", "Blood dictation", "<binary> --toggle")`;
+  `hyprctl binds -j` показывает `SPACE 4 'Blood dictation'` (ctrl=4),
+  `SPACE 64 'Omarchy menu'` (super=64). Шаблон — `deploy/hyprland-bind.conf`.
+- `std.os.args()` возвращает аргументы **без имени программы**
+  (`std/os.blood:487`) → режим в `args[0]`, сокет TUI в `args[1]`
+  (`src/main.blood:80-84`). Источник: живой тест `--toggle` (раньше чтение
+  `args[1]` роняло toggle-клиент во второй демон).
+- Основной сокет `$XDG_RUNTIME_DIR/blood-dictation.sock` (0600, stale unlink
+  перед bind): 1 байт `0x01` toggle → 1 байт состояния (`IDLE=0`,
+  `CONNECTING=1`, `RECORDING=2`, `FINALIZING=3`). Единственный писатель —
+  демон (`src/daemon.blood:184-195`, `src/main.blood:207-235`).
+- Транспорт — на сессию (`daemon_session`, `src/main.blood:294`): один toggle
+  = один `http.Socket` (TCP+TLS handshake блокирующе, ~300 мс), WS-байты
+  читаются неблокирующим probe (`WS_PROBE_WAIT_NS = 30 мс`) в poll-цикле
+  session (ALSA fd + unix toggle + сигналы). Источник: `src/main.blood`,
+  живой прогон (`event=ready` ~1 с после toggle).
+- Демон резидентный: возврат в IDLE после сессии не завершает процесс
+  (`signaled` отдельно от `quit`, `src/main.blood:345-349`); SIGKILL-рестарт
+  снимает stale-сокет без EADDRINUSE. Источник: живой тест SIGKILL + journal.
+
+### 9.2 ALSA (дополнение к §6.9)
+
+- `snd_pcm_start(h)` после `snd_pcm_open` + `snd_pcm_set_params` обязателен:
+  pipewire-alsa capture остаётся в `PREPARED` до первого чтения, poll-фд
+  молчит (probe `micpoll`: 0 событий за 5 с до start, 20 событий за 5 с
+  после; `readi` блокирующе работает и запускает поток). Без start демон
+  висел в дедлоке (`mic_chunks=0`, WS close 1007). Источник: живой probe +
+  `src/mic.blood:77-90`, `src/alsa.blood`, `package.blood` (`ffi.symbols`).
+- Экспорт `snd_pcm_start` в `/usr/lib/libasound.so.2` подтверждён `nm -D`.
+
+### 9.3 UiBridge / TUI
+
+- TUI-процесс: `foot --app-id=blood-dictation-tui <self> --tui <sock>`,
+  сокет `$XDG_RUNTIME_DIR/blood-dictation-tui-<pid демона>` (0600),
+  attach-байт `'A'` ≤500 мс (`src/uibridge.blood`, `src/ui.blood`).
+- Протокол демон→TUI: `'S' state:u8 len:u32le text` (снапшот),
+  `'I'/'D'/'E' len:u32le text` (interim/document/error),
+  `'C' len:u32le ""` (close). TUI→демон: `'A'`; выход TUI = hangup
+  (ранний ack для error-dwell). Источник: `src/uibridge.blood:11-20`,
+  `src/ui.blood:71-84`.
+- Окно TUI в Hyprland 0.56 (Lua):
+  `o.window("blood-dictation-tui", { no_focus = true, no_initial_focus = true,
+  float = true, size = "1000 200", move = "780 1173" })`
+  (`~/.config/hypr/hyprland.lua:38-44`) — маленький OSD внизу по центру
+  монитора 2560×1440; фокус не забирает (`hyprctl activewindow` при показе
+  TUI остаётся на целевом окне). Источник: живой снимок `grim` +
+  `hyprctl clients -j` (`[780,1173] [1000,200] float=True`).
+
+### 9.4 FocusGuard и Sink (доставка)
+
+- `FocusGuard.capture_target()` → `hyprctl activewindow -j` → поле `address`
+  в момент toggle (до spawn TUI). `restore(addr)` в Hyprland 0.56 Lua:
+  **требуется `hl.dispatch(hl.dsp.focus({window='address:<addr>'}))`** —
+  голый `eval "hl.dsp.focus(...)"` возвращает диспетчер и отвечает `ok`,
+  но фокус не переносит (паттерн `/usr/share/omarchy/default/hypr/monitor-workspaces.lua:332`).
+  Подтверждение `activewindow.address == addr` в цикле ≤300 мс
+  (`src/focus.blood:45-72`).
+- **Отклонение от PLAN seam 5**: `wl-copy --sensitive` (plain) вместо
+  `wl-copy --paste-once`. Живой тест: `--paste-once` выходит после stdin
+  и не обслуживает paste (`wl-paste` пуст); plain `--sensitive` форкается
+  и отдаёт буфер. Источник: `.context/card4-report.md`, wl-clipboard 2.3.0
+  (`wl-copy --help`: `--sensitive` = «Hint that the content is sensitive»).
+- Ключевые исправления доставки (`src/deliver.blood`), все проверены живо:
+  1. `std.sys.IoChild.detach()` вместо `abort()`: `abort()` при
+     `own_group: true` шлёт `kill(-pgid)` и убивает форкнутый `wl-copy`,
+     держащий буфер (`kill -TERM -$p` → `wl-paste` «Nothing is copied»).
+  2. `wl-paste -n -t text/plain`: без `-n` добавляется `\n` (19 B → 20 B),
+     `clipboard_matches` ложно всегда; плюс retry до 800 мс на асинхронное
+     завладение буфером форкнутым процессом.
+  3. `wtype -M ctrl v` после подтверждения фокуса; суммарный таймаут
+     ≤DELIVER_TIMEOUT_MS (2 с). Лог шагов (`deliver clipboard_owned=…`,
+     `deliver focus_restored=…`, `deliver paste_sent`) не несёт текст и ключ.
+
+### 9.5 Трей
+
+- Blood не имеет D-Bus в stdlib → отдельный systemd user service
+  `deploy/blood-dictation-tray.service` запускает `deploy/blood-tray.py`
+  (python-dbus + GLib): регистрирует `org.kde.StatusNotifierItem` у
+  Quickshell `org.kde.StatusNotifierWatcher` и `com.canonical.dbusmenu` с
+  пунктом «Выйти из приложения» → `systemctl --user stop blood-dictation
+  blood-dictation-tray`.
+- Сигнатуры watcher'а Quickshell (ПОДТВЕРЖДЕНО `gdbus introspect`):
+  `RegisterStatusNotifierItem(in s service)` — **один** аргумент
+  «`bus_name/object_path`»; com.canonical.dbusmenu (спека Quickshell/Helix):
+  `GetLayout(iias)→u(ia{sv}av)`, `GetGroupProperties(aias)→a(ia{sv})`,
+  `GetProperty(is)→v`, `Event(isvu)`, `AboutToShow(i)→b`. python-dbus 1.5
+  не экспонирует `dbus.Variant` — значения для `v`/`a{sv}` оборачиваются
+  автоматически. Источник: `deploy/blood-tray.py`, `gdbus introspect`,
+  `gdbus call ... RegisteredStatusNotifierItems` →
+  `org.blood.Dictation/org/blood/Dictation`, тест `Activate` → оба сервиса
+  inactive и запись исчезла из watcher'а.
+
+### 9.6 Итог живого E2E и перф
+
+- `docs/perf-baseline.md`: 60 с IDLE (RSS 4300 KiB, ~6.2 мс CPU / 61 с),
+  10 с фраза → `deliver clipboard_owned=true`, `focus_restored=true`,
+  `paste_sent`, `event=final`, `dropped=0`, `sent=284800 B`, `mic_chunks=89`;
+  буфер содержит непустой кириллический транскрипт.
+- Защита от ответов-отказов ассистента (живой регресс 2026-12-27,
+  `src/live.blood:291-318`): SMART voice-edit иногда кладёт в
+  `serverContent.inputTranscription.text` не расшифровку, а ответ модели
+  («I'm sorry, I can't help you with that.», «…I don't have any previous text
+  to work with…») при отсутствии голоса. `live_is_assistant_refusal`
+  отсекает такие строки в `interimInputTranscription` и `inputTranscription`;
+  `t.doc` остаётся пустым → `Final("")` → `EmptyTranscript` («пустая
+  расшифровка»), вставки нет. Регресс-тест в `src/live_tests.blood`; живой
+  тест тишины (null sink, 2 с): `deliver` не вызывался, буфер не изменён.
+- Ограничения (честно): фактическая вставка в синтетическое окно `foot`
+  проверена только по exit-коду `wtype` (текст в приёмнике не появился —
+  `ГИПОТЕЗА`: особенность IME/фокуса foot); интермиттентное «блокирование
+  пробела» при старте — `ГИПОТЕЗА`, статистически не воспроизведено.
+
+## 10. Источники
+
+- Blood: `anomalyco/blood` dev `ce7b7a9ae12bccac1397bf9c4e6d2bdb6b6eb5d8`
+  (sparse-клон `/tmp/opencode/blood-src`), запиненный тег `v0.0.23@f3fc22cb`
+  в `package.lock`; `blood map --sig` v0.0.23-стора;
+  `~/.blood/toolchains/v0.0.23/share/skill/SKILL.md`;
+  `docs/guide/ffi.md`, `pkg/http/README.md`, `pkg/http/client/ws_client.blood`,
+  `pkg/http/websocket.blood`, `pkg/http/h1/socket.blood`, `pkg/http/tls_service.blood`,
+  `pkg/tls/io/stream.blood`, `pkg/tls/io/wire.blood`, `pkg/tls/types.blood`,
+  `std/sys/poll.blood`, `std/sys/unix.blood`, `std/sys/net.blood`,
+  `std/sys/process/capture.blood`, `std/rand.blood`, `std/enc*`, `std/json*`,
+  `std/crypto/sha1.blood`, `std/ffi/ptr.blood`.
+- Google: [Live API reference](https://ai.google.dev/api/live),
+  [get-started-websocket](https://ai.google.dev/gemini-api/docs/live-api/get-started-websocket),
+  [live-transcribe](https://ai.google.dev/gemini-api/docs/live-api/live-transcribe),
+  [live-api overview](https://ai.google.dev/gemini-api/docs/live-api),
+  [api-key](https://ai.google.dev/gemini-api/docs/api-key),
+  [Gemini API reference](https://aistudio.google.com/api-reference),
+  [googleapis/dotnet-genai Live.cs](https://github.com/googleapis/dotnet-genai/blob/main/Google.GenAI/Live.cs).
+- Референс: `Project-Systems/satella2/satella/agent/gemini_live_transcribe.py:29-45,190-325`.
+- Система: `/usr/include/alsa/asoundlib.h`, `/usr/include/alsa/pcm.h`,
+  `/usr/lib/libasound.so.2` (ldconfig).
+- Проект: `SPEC.md`, `PLAN.md` (Карточка 1), `.context/plan-review-report-3.md`.

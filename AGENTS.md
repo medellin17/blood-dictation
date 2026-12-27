@@ -1,0 +1,55 @@
+# AGENTS.md — Blood voice dictation
+
+Документация проекта: [INDEX.md](../../INDEX.md) (воркспейс),
+[docs/handoff.md](docs/handoff.md) (полный бриф для чистой сессии),
+[docs/wire-contract.md](docs/wire-contract.md) §9 (факты с источниками),
+[.context/card4-report.md](.context/card4-report.md) (итог и бэклог).
+Не редактировать `SPEC.md` и `PLAN.md` без явной команды.
+
+## Стек и команды
+
+Blood `v0.0.23`, `export PATH="$HOME/.blood/bin:$PATH"`, все команды из корня
+проекта. Зависимости: `http`, `tui`, `audio`; временные файлы — `/tmp/opencode`.
+Это **не** git-репозиторий; commit/push не применять.
+
+```bash
+blood check && blood lint && blood test && blood build -o blood_dictation
+systemctl --user is-active blood-dictation blood-dictation-tray
+journalctl --user -u blood-dictation --no-pager
+```
+
+`blood lint` выходит 0 при 7 принятых advice; `blood test` — 51/51 passed.
+
+## Состав
+
+- `src/main.blood` — entry (`daemon` / `--toggle` / `--tui`), poll-цикл сессии,
+  `daemon_establish()` (блокирующий DNS→TCP→TLS).
+- `src/daemon.blood` — состояния, таблица переходов, typed-ошибки, эффекты.
+- `src/live.blood`, `src/contract.blood` — sans-I/O LiveTranscriber,
+  raw `BidiGenerateContent` (SMART, PCM 16 kHz s16le mono, 3200 B/100 мс).
+- `src/mic.blood`, `src/alsa.blood` — ALSA FFI (`snd_pcm_start` обязателен).
+- `src/focus.blood`, `src/deliver.blood` — Hyprland focus + `wl-copy`/`wtype`.
+- `src/uibridge.blood`, `src/ui.blood` — отдельный TUI-процесс в `foot`.
+- `deploy/` — systemd-юниты демона и трея (`blood-tray.py`, python-dbus).
+
+## Правила проекта
+
+- `GEMINI_API_KEY` только из `~/.config/systemd/user/blood-dictation.env`
+  (0600); не логировать, не цитировать, `key=` в логах запрещён.
+- Хоткей CTRL+SPACE (`~/.config/hypr/bindings.lua:96`); SUPER+SPACE —
+  Omarchy menu. TUI — маленький OSD внизу, `no_focus` + `no_initial_focus`
+  (`~/.config/hypr/hyprland.lua:38-44`). Hyprland 0.56 Lua: фокус только
+  через `hl.dispatch(hl.dsp.focus({window='address:...'}))`.
+- Тестовый микрофон-риг (null sink) обязательно восстанавливает
+  `pactl set-default-source alsa_input.usb-C-Media_Electronics_Inc._USB_Audio_Device-00.mono-fallback`.
+- `Project-Systems/satella2` — read-only референс; `vibecoding-memory` и
+  `satella2-memory` не трогать.
+- Статусы: `ПОДТВЕРЖДЕНО` / `ГИПОТЕЗА` / `ОПРОВЕРГНУТО`; каждый факт в
+  `docs/wire-contract.md` — с источником.
+
+## Текущий фокус
+
+Карточки 1–4 закрыты. Приоритет №1 в бэклоге: **«очень долго старт после
+CTRL+SPACE»** (записан в `.context/card4-report.md` и
+`docs/perf-baseline.md`). Карточка 5 не начиналась. Новую задачу начинать
+только после явного «давай» пользователя; полный бриф — `docs/handoff.md`.

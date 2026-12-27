@@ -1,0 +1,201 @@
+/// Карточка 2: автотесты MicSource и ChunkQueue на фикстурном слое PcmDevice.
+/// Реальный ALSA здесь не используется (PLAN Карточка 2: «фикстурный провайдер»).
+/// Покрывает чеклист карточки: размер куска 3200 B, переполнение очереди
+/// (drop-oldest + счётчик), восстановление после underrun, закрытие fd,
+/// а также no_device и стойкий underrun (рисковая логика).
+namespace blood_dictation
+
+/// Скриптованное состояние фикстурного устройства.
+@derive(Copy)
+priv struct FixtureState {
+    priv read_calls: u64 = 0,
+    /// 1-based номер чтения, которое возвращает underrun; 0 — никогда.
+    priv underrun_at: u64 = 0,
+    priv always_underrun: bool = false,
+    priv prepare_calls: u64 = 0,
+    priv close_calls: u64 = 0,
+    priv open_ok: bool = true,
+    priv fd: i32 = 42,
+}
+
+/// Заполнитель фикстуры: каждый байт куска = FIXTURE_FILL.
+priv const FIXTURE_FILL: u8 = 0x5A
+
+priv fn fixture_new() -> std.sync.Shared<std.sync.Mutex<FixtureState>> {
+    std.sync.Shared.new_mutex<FixtureState>(FixtureState {})
+}
+
+priv fn fixture_snap(state: view std.sync.Shared<std.sync.Mutex<FixtureState>>) -> FixtureState {
+    std.sync.Shared.with_mutex<FixtureState, FixtureState>(state, |mut st: FixtureState| -> FixtureState { st })
+}
+
+/// Фикстурный слой PcmDevice: хендл игнорируется, ответы скриптуются состоянием.
+priv layer MicFixture(move state: std.sync.Shared<std.sync.Mutex<FixtureState>>): PcmDevice {
+    fn open_capture(name: str, rate: u32, channels: u32) -> Option<std.ffi.MutPtr<u8>> fails { MicError } {
+        let ok: bool = std.sync.Shared.with_mutex<FixtureState, bool>(state, |mut st: FixtureState| -> bool { st.open_ok })
+        if !ok { return Option.None }
+        Option.Some(std.ffi.MutPtr.null())
+    }
+
+    fn read_bytes(h: std.ffi.MutPtr<u8>, mut out: [u8]) -> u64 fails { MicError } {
+        let underrun: bool = std.sync.Shared.with_mutex<FixtureState, bool>(state, |mut st: FixtureState| -> bool {
+            st.read_calls += 1
+            st.always_underrun || (st.underrun_at != 0 && st.read_calls == st.underrun_at)
+        })
+        if underrun { fail MicError.Underrun }
+        for i: u64 in 0..out.len() { out[i] = FIXTURE_FILL }
+        out.len()
+    }
+
+    fn prepare(h: std.ffi.MutPtr<u8>) fails { MicError } {
+        std.sync.Shared.with_mutex<FixtureState, ()>(state, |mut st: FixtureState| { st.prepare_calls += 1 })
+    }
+
+    fn descriptor_fd(h: std.ffi.MutPtr<u8>) -> i32 fails { MicError } {
+        std.sync.Shared.with_mutex<FixtureState, i32>(state, |mut st: FixtureState| -> i32 { st.fd })
+    }
+
+    fn close(h: std.ffi.MutPtr<u8>) fails { MicError } {
+        std.sync.Shared.with_mutex<FixtureState, ()>(state, |mut st: FixtureState| { st.close_calls += 1 })
+    }
+}
+
+/// Буфер на один кусок, заполнен нулями.
+priv fn fixture_buf() -> std.bytes.Bytes {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CHUNK_BYTES)
+    buf.resize(CHUNK_BYTES, 0)
+    buf
+}
+
+test "next_chunk fills a full 3200 B chunk and poll_fd answers the fixture fd" {
+    let state = fixture_new()
+    let handle = state.share()
+    defer std.sync.Shared.release_mutex<FixtureState>(move state)
+    provide { MicFixture(move handle) } {
+        let src = MicSource.new(MIC_DEVICE_NAME, SAMPLE_RATE_HZ.to_u32(), 1)
+        MicSource.open(mut src)?
+        assert MicSource.is_open(src)
+        let buf = fixture_buf()
+        let out: [u8] = buf.slice_mut(0, CHUNK_BYTES)
+        MicSource.next_chunk(mut src, mut out)?
+        assert out[0] == FIXTURE_FILL
+        assert out[CHUNK_BYTES - 1] == FIXTURE_FILL
+        assert MicSource.poll_fd(src)? == 42
+        MicSource.close(mut src)?
+    }
+    let st = fixture_snap(state)
+    assert st.read_calls == 1
+    assert st.close_calls == 1
+}
+
+test "ChunkQueue drops the oldest chunk on overflow and counts it" {
+    let q = ChunkQueue.new()
+    let i: u64 = 0
+    while i < CHUNK_QUEUE_CAPACITY + 1 {
+        let chunk: Vec<u8> = Vec.filled(CHUNK_BYTES, i.to_u8())
+        ChunkQueue.push(mut q, move chunk)
+        i += 1
+    }
+    assert ChunkQueue.len(q) == CHUNK_QUEUE_CAPACITY
+    assert ChunkQueue.dropped(q) == 1
+    let first: Option<Vec<u8>> = ChunkQueue.pop(mut q)
+    if first is .None { assert false }
+    let .Some(chunk) = first else { return }
+    assert chunk.len() == CHUNK_BYTES
+    assert chunk[0] == 1 // самый старый (chunk 0) выкинут; первый в очереди — номер 1
+}
+
+test "underrun recovers via prepare and the chunk is delivered" {
+    let state = fixture_new()
+    std.sync.Shared.with_mutex<FixtureState, ()>(state, |mut st: FixtureState| { st.underrun_at = 1 })
+    let handle = state.share()
+    defer std.sync.Shared.release_mutex<FixtureState>(move state)
+    provide { MicFixture(move handle) } {
+        let src = MicSource.new(MIC_DEVICE_NAME, SAMPLE_RATE_HZ.to_u32(), 1)
+        MicSource.open(mut src)?
+        let buf = fixture_buf()
+        let out: [u8] = buf.slice_mut(0, CHUNK_BYTES)
+        MicSource.next_chunk(mut src, mut out)?
+        assert out[CHUNK_BYTES - 1] == FIXTURE_FILL
+    }
+    let st = fixture_snap(state)
+    assert st.read_calls == 2
+    assert st.prepare_calls == 1
+}
+
+test "persistent underrun surfaces as .Underrun after bounded retries" {
+    let state = fixture_new()
+    std.sync.Shared.with_mutex<FixtureState, ()>(state, |mut st: FixtureState| { st.always_underrun = true })
+    let handle = state.share()
+    defer std.sync.Shared.release_mutex<FixtureState>(move state)
+    provide { MicFixture(move handle) } {
+        let src = MicSource.new(MIC_DEVICE_NAME, SAMPLE_RATE_HZ.to_u32(), 1)
+        MicSource.open(mut src)?
+        let buf = fixture_buf()
+        let out: [u8] = buf.slice_mut(0, CHUNK_BYTES)
+        let failed: Option<MicError> = try {
+            let _ = MicSource.next_chunk(mut src, mut out)?
+            Option.None
+        } catch {
+            err => Option.Some(err),
+        }
+        assert failed is .Some(MicError.Underrun)
+    }
+    let st = fixture_snap(state)
+    assert st.read_calls == MIC_MAX_UNDERRUN_RETRIES + 1
+    assert st.prepare_calls == MIC_MAX_UNDERRUN_RETRIES + 1
+}
+
+test "open failure maps to NoDevice and a closed source refuses reads" {
+    let state = fixture_new()
+    std.sync.Shared.with_mutex<FixtureState, ()>(state, |mut st: FixtureState| { st.open_ok = false })
+    let handle = state.share()
+    defer std.sync.Shared.release_mutex<FixtureState>(move state)
+    provide { MicFixture(move handle) } {
+        let src = MicSource.new(MIC_DEVICE_NAME, SAMPLE_RATE_HZ.to_u32(), 1)
+        let opened: Option<MicError> = try {
+            let _ = MicSource.open(mut src)?
+            Option.None
+        } catch {
+            err => Option.Some(err),
+        }
+        assert opened is .Some(MicError.NoDevice)
+        assert !MicSource.is_open(src)
+        MicSource.close(mut src)?
+        let buf = fixture_buf()
+        let out: [u8] = buf.slice_mut(0, CHUNK_BYTES)
+        let failed: Option<MicError> = try {
+            let _ = MicSource.next_chunk(mut src, mut out)?
+            Option.None
+        } catch {
+            err => Option.Some(err),
+        }
+        assert failed is .Some(MicError.PcmError)
+    }
+    let st = fixture_snap(state)
+    assert st.close_calls == 0
+    assert st.read_calls == 0
+}
+
+test "close releases the device once and is idempotent" {
+    let state = fixture_new()
+    let handle = state.share()
+    defer std.sync.Shared.release_mutex<FixtureState>(move state)
+    provide { MicFixture(move handle) } {
+        let src = MicSource.new(MIC_DEVICE_NAME, SAMPLE_RATE_HZ.to_u32(), 1)
+        MicSource.open(mut src)?
+        MicSource.close(mut src)?
+        MicSource.close(mut src)?
+        assert !MicSource.is_open(src)
+    }
+    let st = fixture_snap(state)
+    assert st.close_calls == 1
+}
+
+test "errno mapping: EPIPE is underrun, EINTR retries, anything else is a pcm error" {
+    assert mic_errno_action(std.os.EPIPE) is .Some(MicError.Underrun)
+    assert mic_errno_action(std.os.EINTR) is .None
+    assert mic_errno_action(std.os.EINVAL) is .Some(MicError.PcmError)
+    assert mic_errno_action(std.os.EBADF) is .Some(MicError.PcmError)
+    assert mic_errno_action(9999) is .Some(MicError.PcmError)
+}

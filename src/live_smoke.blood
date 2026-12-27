@@ -1,0 +1,245 @@
+/// Живой smoke карточки 3: 5-секундная фраза в микрофон → interim виден
+/// до остановки, финал непустой, ключ и `key=` нигде в выводе.
+/// Запуск (ключ из окружения, не логируется):
+///   blood run   (entry = blood_dictation.main, живёт здесь на время карточки 3)
+/// Транспорт — схема Карточки 1 (docs/wire-contract.md §6.7, §7):
+/// DNS → TCP (Net.connect, non-blocking) → TLS (tls.io.Handshake + Socket.handshake) →
+/// sans-I/O LiveTranscriber поверх. Реальный ALSA — только здесь.
+namespace blood_dictation
+
+pub fn live_smoke_entry()
+    needs { std.sys.Host, Alsa, PcmDevice }
+    fails { std.sys.IoError } {
+    provide { PcmDevice.Alsa } {
+        // 1. Ключ из окружения (SPEC сценарий 2: нет ключа — сообщение, не крах).
+        let key_opt: Option<str> = std.sys.Env.var("GEMINI_API_KEY")
+        if key_opt is .None {
+            std.sys.Stdio.write_out("GEMINI_API_KEY не задан — живой smoke пропущен\n")?
+            return ()
+        }
+        let .Some(key) = key_opt else { return () }
+
+        // 2–5. Вся работа под диагностикой: stage-маркеры и тип ошибки.
+        let stage: str = "dns"
+        let debug: str = ""
+        let iterations: u64 = 0
+        let total_read: u64 = 0
+        let total_written: u64 = 0
+        let raw_dump: str = ""
+        let out: str = ""
+        let saw_interim: bool = false
+        let final_text: Option<str> = Option.None
+        let t = LiveTranscriber.new(key, "SMART")
+        let ok: bool = try {
+            // DNS → адрес
+            let addrs: Vec<str> = std.sys.Dns.resolve(WS_HOST)?
+            if addrs.len() == 0 { fail LiveError.Transport }
+            let ip: std.sys.IpAddr = std.sys.IpAddr.parse(addrs[0])?
+            let addr: std.sys.SocketAddr = match ip {
+                .V4(v4) => std.sys.SocketAddr.v4(v4, 443),
+                .V6(v6) => std.sys.SocketAddr.v6(v6, 443),
+            }
+            // TLS-настройки — до создания fd, чтобы линейный fd всегда был
+            // потреблён (Handshake.client или close_quiet на любой ветке).
+            stage = "tls-setup"
+            let roots: tls.TrustStore = try {
+                tls.TrustStore.system()?
+            } catch {
+                _ => fail LiveError.Transport,
+            }
+            let name: tls.ServerName = try {
+                tls.ServerName.parse(WS_HOST)?
+            } catch {
+                _ => fail LiveError.Transport,
+            }
+            let seed_raw: Vec<u8> = try {
+                std.sys.Random.bytes(32)?
+            } catch {
+                _ => fail LiveError.Transport,
+            }
+            let seed: [u8; 32] = [0u8; 32]
+            for i in 0u64..32u64 { seed[i] = seed_raw[i] }
+            let cfg: tls.ClientConfig = tls.ClientConfig { server_name: name, roots: roots }
+            stage = "tcp"
+            let fd: std.os.Fd = std.sys.Net.connect(addr, Option.None)?
+            // Socket.handshake требует non-blocking fd (pkg/http/h1/socket.blood:557).
+            try {
+                std.sys.Net.set_nonblocking(fd, true)?
+            } catch {
+                _ => { std.sys.Net.close_quiet(move fd); fail LiveError.Transport },
+            }
+            stage = "tls"
+            let now_wall: std.time.Timestamp = std.sys.Clock.wall()
+            let now_ms: u64 = std.sys.Clock.now() / 1_000_000
+            let hs: tls.io.Handshake = tls.io.Handshake.client(cfg, fd, seed, now_wall, now_ms, 10_000)
+            let tls_deadline: u64 = std.sys.Clock.now() + 15_000_000_000
+            let sock: http.Socket = try {
+                http.Socket.handshake(hs, tls_deadline)?
+            } catch {
+                _ => fail LiveError.Transport,
+            }
+            defer http.Socket.close(move sock)
+
+            // 3. WS: upgrade → 101 → setup → setupComplete (Ready).
+            stage = "ws"
+            t.start()?
+            let ws_deadline: u64 = std.sys.Clock.now() + 10_000_000_000
+            let n_ws: u64 = t.tx_view().len()
+            sock.write_all(t.tx_view(), ws_deadline)?
+            t.consume_tx(n_ws)
+            total_written += n_ws
+
+            // 4. Микрофон открывается сразу (пре-ролл во время CONNECTING — SPEC §4).
+            stage = "mic"
+            let mic = MicSource.new(MIC_DEVICE_NAME, SAMPLE_RATE_HZ.to_u32(), 1)
+            MicSource.open(mut mic)?
+            let mbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CHUNK_BYTES)
+            mbuf.resize(CHUNK_BYTES, 0)
+            let mout: [u8] = mbuf.slice_mut(0, CHUNK_BYTES)
+
+            // 5. Цикл: read → feed → события → drain tx → mic-кадры → finish.
+            stage = "loop"
+            let rbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536)
+            let begin: u64 = std.sys.Clock.now()
+            let last_chunk: u64 = begin
+            let hard_deadline: u64 = begin + 60_000_000_000
+            loop {
+                let now: u64 = std.sys.Clock.now()
+                iterations += 1
+                // читать серверные байты (короткий дедлайн; TimedOut — пусто)
+                stage = "loop:read"
+                rbuf.clear()
+                let got: Option<u64> = try {
+                    Option.Some(sock.read(mut rbuf, 65_536, now + 30_000_000)?)
+                } catch {
+                    std.sys.IoError { kind } => {
+                        if kind is std.sys.IoKind.TimedOut {
+                            Option.None
+                        } else {
+                            debug.push("read-io: ")
+                            debug.push(std.sys.IoKind.message(kind))
+                            fail LiveError.Transport
+                        }
+                    },
+                    _ => {
+                        debug.push("read-tls")
+                        fail LiveError.Transport
+                    },
+                }
+                if got is .Some {
+                    let n: u64 = got ?? 0u64
+                    total_read += n
+                    if rbuf.len() > 0 && raw_dump.len() < 2000 {
+                        let chunk_str: str = try { std.text.from_utf8_slice(rbuf.view_of())? } catch {
+                            std.Malformed { .. } => {
+                                let rb: [u8] = rbuf.view_of()
+                                let dec: str = ""
+                                let i: u64 = 0
+                                while i < rb.len() && i < 64 {
+                                    let b: u8 = rb[i]
+                                    dec.push("${b.to_u64()} ")
+                                    i += 1
+                                }
+                                dec
+                            },
+                        }
+                        raw_dump.push("<${n}>")
+                        raw_dump.push(chunk_str)
+                    }
+                    if n == 0u64 {
+                        // EOF транспорта: обрыв без close-кадра
+                        stage = "loop:eof"
+                        t.eof()?
+                    } else if rbuf.len() > 0 {
+                        stage = "loop:feed"
+                        t.feed(rbuf.view_of())?
+                    }
+                }
+                // события сессии
+                loop {
+                    let ev: Option<LiveEvent> = t.poll_event(now)
+                    if ev is .None { break }
+                    let .Some(e) = ev else { break }
+                    let ms: u64 = (now - begin) / 1_000_000
+                    match e {
+                        .Ready => { out.push("ready @${ms}ms\n") },
+                        .Interim(text) => {
+                            saw_interim = true
+                            out.push("interim @${ms}ms: ")
+                            out.push(text)
+                            out.push("\n")
+                        },
+                        .Document(text) => {
+                            out.push("document @${ms}ms: ")
+                            out.push(text)
+                            out.push("\n")
+                        },
+                        .Final(text) => {
+                            out.push("final @${ms}ms: ")
+                            out.push(text)
+                            out.push("\n")
+                            final_text = Option.Some(text)
+                        },
+                        .Error(err) => {
+                            out.push("error @${ms}ms: ")
+                            out.push(map_error(err))
+                            out.push("\n")
+                        },
+                    }
+                }
+                // качать tx в сокет
+                stage = "loop:tx"
+                while t.has_tx() {
+                    let n_tx: u64 = t.tx_view().len()
+                    sock.write_all(t.tx_view(), now + 5_000_000_000)?
+                    t.consume_tx(n_tx)
+                    total_written += n_tx
+                }
+                // микрофон: кадр каждые 100 мс (пре-ролл и стрим — через push_pcm)
+                if now - last_chunk >= 100_000_000 {
+                    stage = "loop:mic"
+                    MicSource.next_chunk(mut mic, mut mout)?
+                    t.push_pcm(mout)?
+                    last_chunk = now
+                }
+                // 5 секунд — неблокирующий finish (повтор не нужен: фаза станет Finalizing)
+                let recording: bool = t.current_phase() is .Recording
+                if recording && now - begin >= 5_000_000_000 {
+                    stage = "loop:finish"
+                    t.request_finish(now + FINALIZE_TIMEOUT_S * 1_000_000_000)?
+                }
+                // stop-условия
+                if final_text is .Some { break }
+                let done: bool = t.current_phase() is .Done
+                if done { break }
+                if now >= hard_deadline { break }
+            }
+            MicSource.close(mut mic)?
+            stage = "summary"
+            true
+        } catch {
+            _ => {
+                let phase_str: str = match t.current_phase() {
+                    .Idle => "idle",
+                    .Connecting => "connecting",
+                    .Recording => "recording",
+                    .Finalizing => "finalizing",
+                    .Done => "done",
+                }
+                std.sys.Stdio.write_out("smoke провалился: stage=${stage} phase=${phase_str} ws=${t.ws_phase_name()} iter=${iterations} read=${total_read} written=${total_written} ${debug} unknown=${t.last_unknown()} raw=${raw_dump}\n")?
+                false
+            }
+        }
+        if !ok { return () }
+
+        // 6. Итог: ключ и key= нигде в выводе (критерий PLAN Карточки 3).
+        let final_present: bool = final_text is .Some
+        out.push("saw_interim: ${saw_interim}\n")
+        out.push("final_present: ${final_present}\n")
+        out.push("sent_pcm_bytes: ${t.sent_bytes()}\n")
+        out.push("dropped: ${t.dropped()}\n")
+        std.sys.Stdio.write_out(out)?
+        assert !out.contains(key)
+        assert !out.contains("key=")
+    }
+}

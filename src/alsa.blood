@@ -1,0 +1,50 @@
+/// Захват микрофона через ALSA (libasound.so.2) — FFI-поверхность Карточки 2.
+/// C-сигнатуры сверены с /usr/include/alsa/pcm.h на этой машине:
+/// snd_pcm_open:528, snd_pcm_close:537, snd_pcm_poll_descriptors:542,
+/// snd_pcm_prepare:560, snd_pcm_readi:575, snd_pcm_set_params:681.
+/// Константы: SND_PCM_STREAM_CAPTURE=1 (pcm.h:105-110),
+/// SND_PCM_FORMAT_S16_LE=2 (pcm.h:131-137),
+/// SND_PCM_ACCESS_RW_INTERLEAVED=3 (pcm.h:114-121),
+/// SND_PCM_NONBLOCK=0x1 (pcm.h:405).
+namespace blood_dictation
+
+/// Направление потока: SND_PCM_STREAM_CAPTURE = 1.
+pub const SND_PCM_STREAM_CAPTURE: i32 = 1
+
+/// Блокирующий режим (без SND_PCM_NONBLOCK = 0x1).
+pub const SND_PCM_MODE_BLOCKING: i32 = 0
+
+/// SND_PCM_FORMAT_S16_LE — signed 16-bit little-endian.
+pub const SND_PCM_FORMAT_S16_LE: i32 = 2
+
+/// SND_PCM_ACCESS_RW_INTERLEAVED — read/write доступ, interleaved.
+pub const SND_PCM_ACCESS_RW_INTERLEAVED: i32 = 3
+
+/// struct pollfd (poll.h): ядро отчитывается о готовности дескриптора.
+@repr(C) @derive(Copy)
+pub struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+/// ALSA-сервис. snd_pcm_t — непрозрачный указатель; u8 стоит вместо pointee,
+/// MutPtr — вместо его указателя. out-параметр повторяет форму
+/// std/sys/net.blood getifaddrs (mut Option<Ptr> как C T**); name — CStr
+/// (bare str не crossing C ABI в этом пакете; см. чекер extern_signature).
+/// fails { std.os.Errno }: отрицательный результат fails с errno.
+priv extern service Alsa {
+    fn snd_pcm_open(mut pcm: Option<std.ffi.MutPtr<u8>>, name: std.ffi.CStr, stream: i32, mode: i32) -> i32 fails { std.os.Errno } = "snd_pcm_open";
+    fn snd_pcm_set_params(pcm: std.ffi.MutPtr<u8>, format: i32, access: i32, channels: u32, rate: u32, soft_resample: i32, latency: u32) -> i32 fails { std.os.Errno } = "snd_pcm_set_params";
+    fn snd_pcm_readi(pcm: std.ffi.MutPtr<u8>, @ptr mut buffer: [u8], size: u64) -> i64 fails { std.os.Errno } = "snd_pcm_readi";
+    fn snd_pcm_poll_descriptors(pcm: std.ffi.MutPtr<u8>, @ptr mut pfds: [PollFd], space: u32) -> i32 fails { std.os.Errno } = "snd_pcm_poll_descriptors";
+    fn snd_pcm_close(pcm: std.ffi.MutPtr<u8>) -> i32 fails { std.os.Errno } = "snd_pcm_close";
+    fn snd_pcm_prepare(pcm: std.ffi.MutPtr<u8>) -> i32 fails { std.os.Errno } = "snd_pcm_prepare";
+    fn snd_pcm_start(pcm: std.ffi.MutPtr<u8>) -> i32 fails { std.os.Errno } = "snd_pcm_start";
+    fn snd_strerror(err: i32) -> std.ffi.CStr = "snd_strerror";
+}
+
+/// Текст ошибки ALSA для маппера ошибок демона (Карточка 3).
+pub fn mic_strerror(err: i32) -> str needs { Alsa } {
+    Alsa.snd_strerror(err).to_str() ?? "snd_strerror"
+}

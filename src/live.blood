@@ -1,0 +1,535 @@
+/// Live-клиент gemini-transcribe-live-1: LiveTranscriber поверх sans-I/O
+/// http.WsClient. Схема — Карточка 1 (docs/wire-contract.md §6-§7): демон владеет
+/// сокетом и poll-циклом; LiveTranscriber — чистая sans-I/O логика (feed/push/
+/// poll_event/request_finish). Порядок протокола: setup → setupComplete (Ready) →
+/// activityStart → кадры аудио → activityEnd (docs/wire-contract.md §2, PLAN
+/// таблица состояний). Факты полей — docs/wire-contract.md §3 (Live API reference).
+namespace blood_dictation
+
+/// Гейт WsClient.tx: кадр отправляется, пока tx ниже порога (64 КБ — SPEC §6).
+pub const TX_GATE_BYTES: u64 = 65_536
+
+/// Таймаут финализации: референс сателлы gemini_live_transcribe.py:41,:287 — 45 с.
+pub const FINALIZE_TIMEOUT_S: u64 = 45
+
+/// mimeType PCM-кадра (docs/wire-contract.md §3, пример get-started-websocket).
+pub const AUDIO_MIME: str = "audio/pcm;rate=16000"
+
+/// Протокольная фаза сессии (таблица состояний PLAN: CONNECTING/RECORDING/FINALIZING).
+@derive(std.Eq, std.Show, Copy)
+pub enum LivePhase {
+    /// Не запущена.
+    Idle,
+    /// Upgrade отправлен, ждём 101 и setupComplete.
+    Connecting,
+    /// Ready получен, activityStart отправлен, идёт стрим.
+    Recording,
+    /// activityEnd в очереди, ждём финал.
+    Finalizing,
+    /// Финал получен или терминальная ошибка.
+    Done,
+}
+
+/// Typed-ошибки (SPEC §4, §9; PLAN Карточка 3). Ни одна не несёт URL или ключ —
+/// map_error рендерит их без утечек по построению. Все поля копируемы (u16).
+@derive(std.Eq, std.Show, Copy)
+pub enum LiveError {
+    /// start без GEMINI_API_KEY (SPEC сценарий 2).
+    NoKey,
+    /// Отказ WsClient/Random — без URL и без ключа.
+    Transport,
+    /// Серверное сообщение — невалидный JSON.
+    MalformedServer,
+    /// Транспорт оборвался без close-кадра (1006).
+    Disconnected,
+    /// Пир прислал close-кадр: 1008 — policy/inactivity/ключ, 1011 — internal.
+    Closed { code: u16 },
+    /// Дедлайн финализации прошёл без финала.
+    FinalizeTimeout,
+    /// Операция не допустима в текущей фазе.
+    InvalidPhase,
+}
+
+/// События для демона (PLAN Architecture seam 2): Ready после setupComplete,
+/// Interim/Document/Final, Error(Typed).
+@derive(std.Eq, std.Show)
+pub enum LiveEvent {
+    /// BidiGenerateContentSetupComplete получен.
+    Ready,
+    /// serverContent.interimInputTranscription.text — предпросмотр.
+    Interim(str),
+    /// serverContent.inputTranscription.text — текст сессии (SMART: замещение).
+    Document(str),
+    /// turnComplete/generationComplete — финальный текст.
+    Final(str),
+    /// Typed-ошибка сессии.
+    Error(LiveError),
+}
+
+/// Единый маппер ошибок (SPEC §4): URL и значение ключа вырезаны — LiveError не
+/// содержит ни URL, ни ключа, поэтому рендер безопасен по построению; строки
+/// WsClient никогда не интерполируются в сообщения демона.
+pub fn map_error(err: LiveError) -> str {
+    match err {
+        .NoKey => "GEMINI_API_KEY не задан",
+        .Transport => "ошибка транспорта (WebSocket)",
+        .MalformedServer => "некорректное сообщение сервера",
+        .Disconnected => "WebSocket отключился",
+        .Closed { code } => "WebSocket закрыт кодом ${code}",
+        .FinalizeTimeout => "таймаут финализации",
+        .InvalidPhase => "недопустимая фаза LiveTranscriber",
+    }
+}
+
+/// LiveTranscriber — pure sans-I/O state machine сессии. Демон владеет сокетом,
+/// poll-циклом и часами; LiveTranscriber владеет порядком протокола
+/// (setup → Ready → activityStart → аудио → activityEnd), гейтом по WsClient.tx,
+/// пре-роллом и буфером текста сессии. Инварианты PLAN: аудио до Ready и после
+/// activityEnd не отправляется; не более одной сессии.
+pub struct LiveTranscriber {
+    priv key: str,
+    priv mode: str,
+    priv phase: LivePhase,
+    priv client: http.WsClient,
+    /// Переиспользуемый буфер WS-кадра: clear между кадрами (PLAN Карточка 3).
+    priv scratch: std.bytes.Bytes,
+    /// Переиспользуемая сборка JSON: clear + push_base64 — без аллокаций в цикле.
+    priv json: str,
+    /// Пре-ролл и кадры: 20 слотов, drop-oldest (ChunkQueue — Карточка 2).
+    priv queue: ChunkQueue,
+    /// Отправлено байт PCM; потолок SESSION_PCM_BYTES (включая кадры тишины).
+    priv sent_pcm_bytes: u64,
+    /// Дедлайн финализации (монотонные ns демона); 0 — нет.
+    priv finish_deadline_ns: u64,
+    /// activityEnd поставлен в хвост, ещё не отправлен.
+    priv finish_pending: bool,
+    /// Final уже выдан.
+    priv finalized: bool,
+    /// События для poll_event.
+    priv pending: Vec<LiveEvent>,
+    /// Текущий текст сессии: SMART — замещение, VERBATIM — конкатенация
+    /// (docs/wire-contract.md §3, gemini_live_transcribe.py:225-234).
+    priv doc: str,
+    /// Последнее неопознанное сообщение сервера (ни setupComplete, ни
+    /// serverContent — например {"error":...}). Копия для диагностики.
+    priv unknown: str,
+}
+
+pub fn LiveTranscriber.new(key: str, mode: str) -> LiveTranscriber {
+    LiveTranscriber {
+        key: key.clone(),
+        mode: mode.clone(),
+        phase: .Idle,
+        client: http.WsClient.closed(),
+        scratch: std.bytes.Bytes.new(),
+        json: "",
+        queue: ChunkQueue.new(),
+        sent_pcm_bytes: 0,
+        finish_deadline_ns: 0,
+        finish_pending: false,
+        finalized: false,
+        pending: Vec.new<LiveEvent>(),
+        doc: "",
+        unknown: "",
+    }
+}
+
+/// Текущая фаза сессии.
+pub fn LiveTranscriber.current_phase(t: LiveTranscriber) -> LivePhase { t.phase }
+
+/// Текущий текст сессии (SMART-буфер); при таймауте финализации демон
+/// вставляет именно его (таблица состояний PLAN).
+pub fn LiveTranscriber.text(t: LiveTranscriber) -> str { t.doc.clone() }
+
+/// Последнее неопознанное сообщение сервера (ни setupComplete, ни
+/// serverContent — например {"error":...}); "" если таких не было.
+pub fn LiveTranscriber.last_unknown(t: LiveTranscriber) -> str { t.unknown.clone() }
+
+/// Фаза WsClient под LiveTranscriber (диагностика smoke).
+pub fn LiveTranscriber.ws_phase_name(t: LiveTranscriber) -> str {
+    match http.WsClient.phase(t.client) {
+        .Handshaking => "handshaking",
+        .Open => "open",
+        .Closing => "closing",
+        .Closed => "closed",
+    }
+}
+
+/// Байт PCM отправлено (включая кадры тишины keepalive).
+pub fn LiveTranscriber.sent_bytes(t: LiveTranscriber) -> u64 { t.sent_pcm_bytes }
+
+/// Кадров в очереди (пре-ролл + неотправленные).
+pub fn LiveTranscriber.queued(t: LiveTranscriber) -> u64 { ChunkQueue.len(t.queue) }
+
+/// Счётчик выкинутых при переполнении очереди кадров (drop-oldest).
+pub fn LiveTranscriber.dropped(t: LiveTranscriber) -> u64 { ChunkQueue.dropped(t.queue) }
+
+/// Потолок сессии по отправленным байтам достигнут (SPEC §6: 17 280 000 B).
+pub fn LiveTranscriber.limit_reached(t: LiveTranscriber) -> bool {
+    t.sent_pcm_bytes >= SESSION_PCM_BYTES
+}
+
+/// Есть неотправленные байты в WsClient.tx (демон качает их в сокет).
+pub fn LiveTranscriber.has_tx(t: LiveTranscriber) -> bool { http.WsClient.has_tx(t.client) }
+
+/// Неотправленные байты (upgrade-запрос, кадры, close-эхо, pong).
+pub fn LiveTranscriber.tx_view(t: LiveTranscriber) -> [u8] { http.WsClient.tx_view(t.client) }
+
+/// Пометить n байт tx отправленными (демон после записи в сокет).
+pub fn LiveTranscriber.consume_tx(mut t: LiveTranscriber, n: u64) {
+    http.WsClient.consume_tx(mut t.client, n)
+}
+
+/// Ёмкость scratch-буфера кадра: стабильна после первого кадра (переиспользование).
+pub fn LiveTranscriber.scratch_cap(t: LiveTranscriber) -> u64 { std.bytes.Bytes.cap(t.scratch) }
+
+/// Свежая маска на кадр (RFC 6455 §5.3: новый ключ на каждый кадр).
+priv fn live_fresh_mask() -> [u8; 4] needs { std.sys.Random } fails { LiveError } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(4)? } catch {
+        std.os.Errno { .. } => fail LiveError.Transport,
+    }
+    if raw.len() != 4 { fail LiveError.Transport }
+    [raw[0], raw[1], raw[2], raw[3]]
+}
+
+/// Отправить один собранный JSON-кадр: base64 → JSON (t.json) → WS-кадр в
+/// scratch; scratch очищается между кадрами (PLAN Карточка 3: один
+/// переиспользуемый scratch-буфер на сессию).
+priv fn live_send_json(mut t: LiveTranscriber, json_text: str) needs { std.sys.Random } fails { LiveError } {
+    let mask: [u8; 4] = live_fresh_mask()?
+    let werr: Option<http.WsError> = try {
+        http.WsClient.send_text_into(t.client, json_text, mask, mut t.scratch)?
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    }
+    if werr is .Some { fail LiveError.Transport }
+    http.WsClient.push_unsent_tx(mut t.client, t.scratch.view_of())
+    std.bytes.Bytes.clear(mut t.scratch)
+}
+
+/// Собрать JSON аудио-кадра в переиспользуемом буфере (без аллокаций:
+/// std.text.clear сохраняет ёмкость, push_base64 пишет в неё).
+priv fn live_audio_json(mut t: LiveTranscriber, chunk: [u8]) {
+    std.text.clear(mut t.json)
+    t.json.push("{\"realtimeInput\":{\"audio\":{\"data\":\"")
+    std.enc.push_base64(mut t.json, chunk, chunk.len(), std.enc.Base64.Standard)
+    t.json.push("\",\"mimeType\":\"")
+    t.json.push(AUDIO_MIME)
+    t.json.push("\"}}}")
+}
+
+/// Собрать JSON activityStart/activityEnd.
+priv fn live_activity_json(mut t: LiveTranscriber, end: bool) {
+    std.text.clear(mut t.json)
+    if end {
+        t.json.push("{\"realtimeInput\":{\"activityEnd\":{}}}")
+    } else {
+        t.json.push("{\"realtimeInput\":{\"activityStart\":{}}}")
+    }
+}
+
+/// Скачать очередь в tx, пока гейт (WsClient.tx < 64 КБ) открыт; activityEnd
+/// идёт последним — после всех кадров аудио (FIFO очереди).
+priv fn live_drain(mut t: LiveTranscriber) needs { std.sys.Random } fails { LiveError } {
+    let active: bool = t.phase is .Recording || t.phase is .Finalizing
+    if !active { return () }
+    let ws_open: bool = http.WsClient.phase(t.client) is .Open
+    if !ws_open { return () }
+    while ChunkQueue.len(t.queue) > 0 {
+        let tx_len: u64 = http.WsClient.tx_view(t.client).len()
+        if tx_len >= TX_GATE_BYTES { break }
+        let popped: Option<Vec<u8>> = ChunkQueue.pop(mut t.queue)
+        if popped is .None { break }
+        let .Some(data) = popped else { break }
+        live_audio_json(mut t, data)
+        let j: str = t.json
+        live_send_json(mut t, j)?
+        t.sent_pcm_bytes += data.len()
+    }
+    if t.finish_pending && ChunkQueue.len(t.queue) == 0 {
+        live_activity_json(mut t, true)
+        let j: str = t.json
+        live_send_json(mut t, j)?
+        t.finish_pending = false
+    }
+}
+
+/// Запустить сессию: построить upgrade-запрос (WsClient.connect — чистый, без
+/// сети; docs/wire-contract.md §6.1). Демон сам запишет tx в транспорт.
+/// Nonce — std.sys.Random (Live: getentropy; в тестах — Fixed).
+pub fn LiveTranscriber.start(mut t: LiveTranscriber) needs { std.sys.Random } fails { LiveError } {
+    if t.key.len() == 0 { fail LiveError.NoKey }
+    // Новая сессия: сброс состояния предыдущей (повторные toggle демона —
+    // «не более одной Live-сессии», PLAN «Состояние и инварианты»).
+    t.queue = ChunkQueue.new()
+    t.sent_pcm_bytes = 0
+    t.finish_deadline_ns = 0
+    t.finish_pending = false
+    t.finalized = false
+    t.pending = Vec.new<LiveEvent>()
+    t.doc = ""
+    t.unknown = ""
+    std.text.clear(mut t.json)
+    std.bytes.Bytes.clear(mut t.scratch)
+    let raw: Vec<u8> = try { std.sys.Random.bytes(16)? } catch {
+        std.os.Errno { .. } => fail LiveError.Transport,
+    }
+    if raw.len() != 16 { fail LiveError.Transport }
+    let nonce: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { nonce[i] = raw[i] }
+    let headers: [(str, str)] = [(API_KEY_HEADER, t.key.clone())]
+    let client: http.WsClient = try {
+        http.WsClient.connect(WS_HOST, WS_TARGET, nonce, headers, Option.None, http.WsClientConfig {})?
+    } catch {
+        _ => fail LiveError.Transport,
+    }
+    t.client = client
+    t.phase = .Connecting
+}
+
+/// Отсечь ответы-отказы ассистента, которые SMART voice-edit иногда кладёт в
+/// `serverContent.inputTranscription.text` при отсутствии голоса (живой случай
+/// 2026-12-27: «I'm sorry, I can't help you with that.», «I'm sorry, but I don't
+/// have any previous text to work with…»). Это НЕ расшифровка речи, а ответ
+/// модели: вставлять его запрещено. Условие — извинение/отказ в комбинации с
+/// маркером невозможности, чтобы не отсечь обычную диктовку «I'm sorry, I'll
+/// be late». Чистая функция, без URL и ключа.
+pub fn live_is_assistant_refusal(text: str) -> bool {
+    let low: str = std.text.lower(text)
+    if std.text.contains(low, "i can't help")
+        || std.text.contains(low, "i cannot help")
+        || std.text.contains(low, "as an ai") {
+        return true
+    }
+    let sorry: bool = std.text.starts_with(low, "i'm sorry")
+        || std.text.starts_with(low, "i am sorry")
+        || std.text.starts_with(low, "sorry,")
+    if !sorry { return false }
+    return std.text.contains(low, "can't")
+        || std.text.contains(low, "cannot")
+        || std.text.contains(low, "unable")
+        || std.text.contains(low, "no previous")
+        || std.text.contains(low, "don't have any previous")
+        || std.text.contains(low, "do not have any previous")
+}
+
+/// Обработать одно серверное сообщение (camelCase-поля, docs/wire-contract.md §3).
+priv fn live_handle_text(mut t: LiveTranscriber, text: str) needs { std.sys.Random } fails { LiveError } {
+    let src: [u8] = text
+    let root: std.json.Cursor = std.json.Cursor.new(src)
+    // setupComplete → Ready: activityStart сразу после Ready, затем выливка пре-ролла.
+    let sc: Option<std.json.Cursor> = try { root.opt_field("setupComplete")? } catch {
+        std.json.Bad { .. } => fail LiveError.MalformedServer,
+    }
+    if sc is .Some {
+        t.phase = .Recording
+        live_activity_json(mut t, false)
+        let j: str = t.json
+        live_send_json(mut t, j)?
+        t.pending.push(LiveEvent.Ready)
+        live_drain(mut t)?
+        return ()
+    }
+    let content: Option<std.json.Cursor> = try { root.opt_field("serverContent")? } catch {
+        std.json.Bad { .. } => fail LiveError.MalformedServer,
+    }
+    if content is .None {
+        // Ни setupComplete, ни serverContent — копируем для диагностики
+        // (например {"error":...}); фаза при этом не меняется.
+        if sc is .None { t.unknown = text.clone() }
+        return ()
+    }
+    let .Some(sc_content) = content else { return () }
+    // interimInputTranscription → предпросмотр (документ не перезаписывает).
+    let interim: Option<std.json.Cursor> = try { sc_content.opt_field("interimInputTranscription")? } catch {
+        std.json.Bad { .. } => fail LiveError.MalformedServer,
+    }
+    if interim is .Some {
+        let .Some(ic) = interim else { return () }
+        let txt: str = try { ic.str_or("text", "")? } catch {
+            std.json.Bad { .. } => fail LiveError.MalformedServer,
+        }
+        if !live_is_assistant_refusal(txt) { t.pending.push(LiveEvent.Interim(txt)) }
+    }
+    // inputTranscription → текст сессии: SMART замещает, VERBATIM конкатенирует;
+    // text = null → "" (docs/wire-contract.md §3). Ответы-отказы ассистента
+    // (не речь) игнорируются — иначе «I'm sorry, I can't help you with that.»
+    // попадает в буфер и вставляется вместо расшифровки.
+    let fin: Option<std.json.Cursor> = try { sc_content.opt_field("inputTranscription")? } catch {
+        std.json.Bad { .. } => fail LiveError.MalformedServer,
+    }
+    if fin is .Some {
+        let .Some(fc) = fin else { return () }
+        let txt: str = try { fc.str_or("text", "")? } catch {
+            std.json.Bad { .. } => fail LiveError.MalformedServer,
+        }
+        if !live_is_assistant_refusal(txt) {
+            t.pending.push(LiveEvent.Document(txt.clone()))
+            if t.mode == "SMART" {
+                t.doc = txt
+            } else {
+                t.doc.push(txt)
+            }
+        }
+    }
+    // generationComplete / turnComplete → Final (референс сателлы :235-237).
+    let gc: Option<bool> = try { sc_content.opt_bool("generationComplete")? } catch {
+        std.json.Bad { .. } => fail LiveError.MalformedServer,
+    }
+    let tc: Option<bool> = try { sc_content.opt_bool("turnComplete")? } catch {
+        std.json.Bad { .. } => fail LiveError.MalformedServer,
+    }
+    let done_signal: bool = (gc ?? false) || (tc ?? false)
+    if done_signal && !t.finalized {
+        t.finalized = true
+        t.phase = .Done
+        t.pending.push(LiveEvent.Final(t.doc.clone()))
+    }
+}
+
+/// Закрытая сессия: clean close с кодом или abnormal (обрыв транспорта).
+/// После выданного Final — тихий переход в Done (чистый финал сервера).
+priv fn live_handle_closed(mut t: LiveTranscriber, closed: http.WsClosed) {
+    if t.finalized {
+        t.phase = .Done
+        return ()
+    }
+    t.phase = .Done
+    match closed {
+        .Clean(close) => match close {
+            .Status { code } => t.pending.push(LiveEvent.Error(LiveError.Closed { code })),
+            .NoStatus => t.pending.push(LiveEvent.Error(LiveError.Closed { code: 1005 })),
+        },
+        .Abnormal => t.pending.push(LiveEvent.Error(LiveError.Disconnected)),
+    }
+}
+
+/// Обработать события WsClient: Opened → setup-кадр; Message → парсер;
+/// Closed → typed-ошибка; control-ответы (auto-Pong, close-эхо) → tx с новой маской.
+priv fn live_process_events(mut t: LiveTranscriber, move events: Vec<http.WsEvent>) needs { std.sys.Random } fails { LiveError } {
+    while events.len() > 0 {
+        let ev: Option<http.WsEvent> = try { Option.Some(events.remove(0)?) } catch {
+            std.NotFound { .. } => Option.None,
+        }
+        if ev is .None { break }
+        let .Some(ev) = ev else { break }
+        match ev {
+            .Opened { .. } => {
+                // 101 получен: первое и единственное первое сообщение — setup
+                // (docs/wire-contract.md §2).
+                t.json = setup_frame_json(t.mode)
+                let j: str = t.json
+                live_send_json(mut t, j)?
+            },
+            .Message(msg) => {
+                match msg {
+                    .Text(text) => live_handle_text(mut t, text)?,
+                    .Binary(data) => {
+                        // Живой smoke: Google шлёт JSON бинарными кадрами
+                        // (opcode 0x2, pretty-print). Те же поля из байт.
+                        let body: [u8] = data
+                        let text: str = try { std.text.from_utf8_slice(body)? } catch {
+                            _ => fail LiveError.MalformedServer,
+                        }
+                        live_handle_text(mut t, text)?
+                    },
+                }
+            },
+            .Ping(_) => (),
+            .Pong(_) => (),
+            .Closed(closed) => live_handle_closed(mut t, closed),
+        }
+        // Control-ответы (auto-Pong, close-эхо) — в tx со свежей маской;
+        // демон качает их вместе с остальным tx.
+        while http.WsClient.has_pending_reply(t.client) {
+            let mask: [u8; 4] = live_fresh_mask()?
+            let _ = http.WsClient.encode_next_reply(mut t.client, mask)
+        }
+    }
+}
+
+/// Скармить байты транспорта (демон: WS-fd readable → read → feed).
+/// Ошибки протокола превращаются в typed LiveError без URL и ключа.
+pub fn LiveTranscriber.feed(mut t: LiveTranscriber, data: [u8]) needs { std.sys.Random } fails { LiveError } {
+    if t.phase is .Idle { fail LiveError.InvalidPhase }
+    if t.phase is .Done { return () }
+    let events: Vec<http.WsEvent> = Vec.new()
+    let werr: Option<http.WsError> = try {
+        http.WsClient.receive(mut t.client, data, mut events)?
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    }
+    live_process_events(mut t, move events)?
+    if werr is .Some { fail LiveError.Transport }
+}
+
+/// Обрыв транспорта без close-кадра (RFC 6455 §7.2.1, псевдокод 1006).
+pub fn LiveTranscriber.eof(mut t: LiveTranscriber) needs { std.sys.Random } fails { LiveError } {
+    if t.phase is .Idle { fail LiveError.InvalidPhase }
+    if t.phase is .Done { return () }
+    let events: Vec<http.WsEvent> = Vec.new()
+    http.WsClient.on_eof(mut t.client, mut events)
+    live_process_events(mut t, move events)?
+}
+
+/// Пульнуть один PCM-кадр: пре-ролл в Connecting (без отправки), enqueue +
+/// drain в Recording; после потолка — drop; после activityEnd — drop
+/// (инвариант PLAN: аудио до Ready и после activityEnd не отправляется).
+pub fn LiveTranscriber.push_pcm(mut t: LiveTranscriber, chunk: [u8]) needs { std.sys.Random } fails { LiveError } {
+    if t.phase is .Idle { fail LiveError.InvalidPhase }
+    if t.phase is .Finalizing || t.phase is .Done { return () }
+    if t.phase is .Recording && t.sent_pcm_bytes >= SESSION_PCM_BYTES { return () }
+    let owned: Vec<u8> = Vec.with_capacity(chunk.len())
+    owned.push_bytes(chunk)
+    ChunkQueue.push(mut t.queue, move owned)
+    if t.phase is .Recording { live_drain(mut t)? }
+}
+
+/// Keepalive: кадр тишины 3200 B нулей при паузе PCM (серверный inactivity
+/// 120 с; WS Ping/Pong его не сбрасывают — docs/wire-contract.md §4).
+/// Только в Recording: после activityEnd аудио не отправляется.
+/// Кадры тишины считаются в потолке отправленных байт (PLAN бюджет).
+pub fn LiveTranscriber.push_keepalive(mut t: LiveTranscriber) needs { std.sys.Random } fails { LiveError } {
+    let recording: bool = t.phase is .Recording
+    if !recording { return () }
+    let zeros: Vec<u8> = Vec.filled(CHUNK_BYTES, 0u8)
+    ChunkQueue.push(mut t.queue, move zeros)
+    live_drain(mut t)?
+}
+
+/// неблокирующий запрос финализации (PLAN Карточка 3): выставляет запрос и
+/// дедлайн для poll-цикла; activityEnd встаёт в хвост очереди (после аудио).
+/// Повторный вызов в Finalizing — no-op (вторая сессия не запускается).
+pub fn LiveTranscriber.request_finish(mut t: LiveTranscriber, deadline_ns: u64) needs { std.sys.Random } fails { LiveError } {
+    if t.phase is .Idle || t.phase is .Connecting { fail LiveError.InvalidPhase }
+    if t.phase is .Finalizing || t.phase is .Done { return () }
+    t.phase = .Finalizing
+    t.finish_deadline_ns = deadline_ns
+    t.finish_pending = true
+    live_drain(mut t)?
+}
+
+/// Pump очереди в tx (демон: сокет writable / каждая итерация poll-цикла).
+pub fn LiveTranscriber.pump(mut t: LiveTranscriber) needs { std.sys.Random } fails { LiveError } {
+    live_drain(mut t)?
+}
+
+/// Взять следующее событие для демона. Сначала очередь событий, затем дедлайн
+/// финализации (now_ns — монотонные ns часов демона).
+pub fn LiveTranscriber.poll_event(mut t: LiveTranscriber, now_ns: u64) -> Option<LiveEvent> {
+    if t.pending.len() > 0 {
+        let ev: Option<LiveEvent> = try { Option.Some(t.pending.remove(0)?) } catch {
+            std.NotFound { .. } => Option.None,
+        }
+        if ev is .None { return Option.None }
+        return ev
+    }
+    let finalizing: bool = t.phase is .Finalizing
+    if finalizing && !t.finalized && t.finish_deadline_ns != 0 && now_ns >= t.finish_deadline_ns {
+        t.phase = .Done
+        return Option.Some(LiveEvent.Error(LiveError.FinalizeTimeout))
+    }
+    return Option.None
+}

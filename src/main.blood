@@ -1,0 +1,528 @@
+/// Карточка 4: entry демона — режимы `daemon` / `--toggle` / `--tui` (PLAN
+/// Карточка 4). Основной сокет: 1 байт toggle → 1 байт состояния (SPEC §7),
+/// 0600, stale unlink перед bind, SIGTERM/SIGINT cleanup. Один poll-цикл:
+/// ALSA fd + Unix-сокет + сигналы через std.sys.Poll; WS — неблокирующий
+/// probe `http.Socket` (Socket владеет собственным poller'ом, его fd демону
+/// недоступен — SPEC §9 риск закрыт этим способом); таймеры — poll-слайсы
+/// (POLL_SLICE_MS) и дедлайны. Сессия — отдельная функция с простым локальным
+/// Socket (паттерн live_smoke): один toggle = одна сессия = один транспорт.
+/// Ключ GEMINI_API_KEY — только из окружения (EnvironmentFile), в журнал не
+/// попадает (единый рендерер daemon_error_message, SPEC §4/§8).
+namespace blood_dictation
+
+/// Слайс poll-цикла: WS-probe не чаще, чем раз в POLL_SLICE_MS.
+priv const POLL_SLICE_MS: u64 = 25
+
+/// Окно ожидания WS-пробы. fd сокета НЕ в poll-цикле демона (http.Socket
+/// владеет собственным poller'ом), поэтому проба — единственный способ
+/// забрать пришедшие данные; дедлайн `now` истечает до того, как socket_fill
+/// проверит fd, и ответ сервера не читается вовсе (живой смоук карточки 4:
+/// Ready не пришёл за 10 с). Рабочее значение — как в live_smoke (30 мс).
+priv const WS_PROBE_WAIT_NS: u64 = 30_000_000
+
+/// Конец сессии: Idle (машина вернулась в IDLE) или Signaled (SIGTERM/SIGINT).
+@derive(std.Eq, std.Show, Copy)
+priv enum SessionEnd {
+    Idle,
+    Signaled,
+}
+
+/// Имя состояния по байту — для stdout `--toggle`-клиента и журнала.
+priv fn daemon_state_name(b: u8) -> str {
+    match b {
+        0u8 => "IDLE",
+        1u8 => "CONNECTING",
+        2u8 => "RECORDING",
+        3u8 => "FINALIZING",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Путь основного сокета: `$XDG_RUNTIME_DIR/blood-dictation.sock` (0600).
+/// None — нет XDG_RUNTIME_DIR.
+pub fn daemon_socket_path() -> Option<str> needs { std.sys.Env } {
+    let xdg: Option<str> = std.sys.Env.var("XDG_RUNTIME_DIR")
+    if xdg is .None { return Option.None }
+    let .Some(dir) = xdg else { return Option.None }
+    let path: str = dir.clone()
+    path.push("/blood-dictation.sock")
+    Option.Some(path)
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, Alsa, PcmDevice.Alsa, FocusGuard.Hyprland, Sink.Real, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
+        let args: Vec<str> = std.os.args()
+        let mode: str = app_mode_of(args)
+        if mode == "--tui" {
+            let sock: str = ""
+            if args.len() > 1 { sock = args[1] }
+            ui_main(sock)?
+            return ()
+        }
+        if mode == "--toggle" {
+            toggle_client()?
+            return ()
+        }
+        daemon_main()?
+    }
+}
+
+/// Режим работы из `std.os.args()`: аргументы возвращаются **без имени
+/// программы** (`./tool -l` → `["-l"]`, std/os.blood), поэтому режим — `args[0]`;
+/// пусто — демон. Регрессия (найден живым смоуком карточки 4): чтение режима из
+/// `args[1]` роняло `--toggle` (args=`["--toggle"]`) в `daemon_main` —
+/// toggle-клиент становился вторым демоном, топтал сокет (stale unlink + свой
+/// bind + unlink на выходе) и вис в собственном epoll.
+priv fn app_mode_of(args: Vec<str>) -> str {
+    let mode: str = ""
+    if args.len() > 0 { mode = args[0] }
+    return mode.clone()
+}
+
+/// `--toggle`: stateless-клиент — 1 байт toggle → 1 байт состояния → stdout.
+priv fn toggle_client() needs { std.sys.Host } fails { std.sys.IoError } {
+    let path_opt: Option<str> = daemon_socket_path()
+    if path_opt is .None {
+        std.sys.Stdio.write_out("blood-dictation: XDG_RUNTIME_DIR не задан\n")?
+        return ()
+    }
+    let .Some(path) = path_opt else { return () }
+    let fd: std.os.Fd = std.sys.Unix.connect(path)?
+    let _w: bool = try { std.sys.Net.send(fd, [TOGGLE_BYTE])?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+    let n: u64 = try { std.sys.Net.recv_upto(fd, mut buf, 1u64)? } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    let _r: i32 = std.os.into_raw(move fd)
+    if n == 0u64 {
+        std.sys.Stdio.write_out("blood-dictation: пустой ответ демона\n")?
+        return ()
+    }
+    let b: [u8] = buf.view_of()
+    std.sys.Stdio.write_out("${daemon_state_name(b[0])}\n")?
+}
+
+/// Демон: ключ из окружения, сокет 0600, внешний цикл (unix + сигналы).
+/// Каждый toggle с состоянием != IDLE запускает сессию (daemon_session).
+priv fn daemon_main()
+    needs { std.sys.Host, FocusGuard, Sink, PcmDevice } fails { std.sys.IoError } {
+    let key: str = match std.sys.Env.var("GEMINI_API_KEY") {
+        .Some(k) => k.clone(),
+        .None => "",
+    }
+    let path_opt: Option<str> = daemon_socket_path()
+    if path_opt is .None {
+        std.sys.Stdio.write_out("blood-dictation: XDG_RUNTIME_DIR не задан\n")?
+        return ()
+    }
+    let .Some(sock_path) = path_opt else { return () }
+    let d = daemon_new(key, "SMART", SESSION_PCM_BYTES)
+    // Stale unlink перед bind (SIGKILL-рестарт без EADDRINUSE, SPEC §8).
+    let _gone: bool = try { std.sys.Fs.remove(sock_path)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    let listen: std.os.Fd = std.sys.Unix.listen_with_mode(sock_path, 4, 0o600)?
+    let listen_raw: i32 = std.os.into_raw(move listen)
+    let lis: std.os.Fd = std.os.from_raw(listen_raw)
+    let _nb: bool = try { std.sys.Net.set_nonblocking(lis, true)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _l0: i32 = std.os.into_raw(move lis)
+    let sigs: Vec<std.sys.Signal> = [std.sys.Signal.Term, std.sys.Signal.Int]
+    let watch: std.sys.SignalWatcher = std.sys.Signals.open(sigs)?
+    // Линейный watcher потребляется на всех путях выхода (defer + промежуточные
+    // borrow'и: poll_fd/try_recv/daemon_session — всё view).
+    defer { std.sys.Signals.close(move watch) ?? () }
+    let foot_state = ui_foot_state_new()
+    provide { UiBridge.Foot(move foot_state) } {
+        let quit: bool = false
+        let poller: std.sys.Poller = std.sys.Poll.open()?
+        std.sys.Poll.register(mut poller, listen_raw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+        let sig: Option<std.os.BorrowedFd> = std.sys.Signals.poll_fd(watch)
+        if sig is .Some {
+            let .Some(sb) = sig else { std.sys.Poll.close(mut poller)?; return () }
+            std.sys.Poll.register_fd(mut poller, sb, std.sys.Token { raw: 2u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+        }
+        while !quit {
+            let events: Vec<std.sys.PollEvent> = Vec.new<std.sys.PollEvent>()
+            let _nw: u64 = std.sys.Poll.wait(mut poller, mut events, Option.None)?
+            let i: u64 = 0
+            while i < events.len() {
+                let ev: std.sys.PollEvent = events[i]
+                if ev.token.raw == 1u64 && ev.readable {
+                    let client_raw: i32 = daemon_accept_toggle(listen_raw)
+                    if client_raw >= 0 {
+                        daemon_serve_toggle(mut d, client_raw)
+                        if !(daemon_state(d) is .Idle) {
+                            let se: SessionEnd = daemon_session(mut d, listen_raw, watch)?
+                            if se is .Signaled { quit = true }
+                        }
+                    }
+                }
+                if ev.token.raw == 2u64 {
+                    let s: Option<std.sys.Signal> = std.sys.Signals.try_recv(watch)?
+                    if s is .Some { quit = true }
+                }
+                i += 1
+            }
+        }
+        std.sys.Poll.close(mut poller)?
+        // Cleanup (SPEC §7): TUI-сессия.
+        UiBridge.close()
+    }
+    // Cleanup (SPEC §7): сокет (watcher — через defer выше).
+    let lf: std.os.Fd = std.os.from_raw(listen_raw)
+    let _lc: bool = try { std.sys.Net.close(move lf)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _un: bool = try { std.sys.Fs.remove(sock_path)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Accept одного toggle-клиента на неблокирующем лайнере: raw fd клиента
+/// (-1 — отказ) либо -1 при пустом ответе клиента.
+priv fn daemon_accept_toggle(listen_raw: i32) -> i32 needs { std.sys.Unix } {
+    let lis: std.os.Fd = std.os.from_raw(listen_raw)
+    let acc: Option<std.os.Fd> = try { Option.Some(std.sys.Unix.accept(lis)?) } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let _l: i32 = std.os.into_raw(move lis)
+    let out: i32 = -1
+    match move acc {
+        .Some(a) => { out = std.os.into_raw(move a) },
+        .None => (),
+    }
+    return out
+}
+
+/// Обслужить toggle-клиент: 1 байт → handle(Toggle) → 1 байт состояния,
+/// журнал-строка без ключа и URL.
+priv fn daemon_serve_toggle(mut d: Daemon, client_raw: i32)
+    needs { UiBridge, FocusGuard, Sink, PcmDevice, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Net } {
+    let cf: std.os.Fd = std.os.from_raw(client_raw)
+    let cbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+    let cn: u64 = try { std.sys.Net.recv_upto(cf, mut cbuf, 1u64)? } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    let _cr: i32 = std.os.into_raw(move cf)
+    if cn == 0u64 {
+        daemon_close_fd(client_raw)
+        return ()
+    }
+    daemon_handle(mut d, .Toggle)
+    let sb: u8 = daemon_state_byte(daemon_state(d))
+    let cf2: std.os.Fd = std.os.from_raw(client_raw)
+    let _w: bool = try { std.sys.Net.send(cf2, [sb])?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _cr2: i32 = std.os.into_raw(move cf2)
+    daemon_close_fd(client_raw)
+    let name: str = daemon_state_name(sb)
+    let dropped: u64 = LiveTranscriber.dropped(d.live)
+    let _log: bool = try {
+        std.sys.Stdio.write_out("toggle state=${name} dropped=${dropped}\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Закрыть raw fd (best-effort).
+priv fn daemon_close_fd(raw: i32) needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let _c: bool = try { std.sys.Net.close(move fd)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Строка журнала для перф-бейзлайна и переходов состояний (stdout → journald,
+/// systemd --user). Best-effort: отказ записи не роняет демон. Ключ и URL не
+/// несутся (единый рендерер daemon_error_message, SPEC §8).
+priv fn daemon_log(line: str) needs { std.sys.Stdio } {
+    let _ok: bool = try { std.sys.Stdio.write_out("${line}\n")?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Установить транспорт: DNS → TCP → TLS (блокирующе, ~300 мс типично;
+/// пре-ролл микрофона копится в ALSA, не теряя первые слова).
+priv fn daemon_establish() -> http.Socket
+    needs { std.sys.Host } fails { std.sys.IoError, tls.Error, std.Malformed, std.sys.DnsError, tls.BadServerName, std.os.Errno } {
+    let addrs: Vec<str> = std.sys.Dns.resolve(WS_HOST)?
+    if addrs.len() == 0 { fail std.sys.io(std.sys.IoKind.NotFound, WS_HOST) }
+    let ip: std.sys.IpAddr = std.sys.IpAddr.parse(addrs[0])?
+    let addr: std.sys.SocketAddr = match ip {
+        .V4(v4) => std.sys.SocketAddr.v4(v4, 443),
+        .V6(v6) => std.sys.SocketAddr.v6(v6, 443),
+    }
+    let roots: tls.TrustStore = tls.TrustStore.system()?
+    let name: tls.ServerName = tls.ServerName.parse(WS_HOST)?
+    let seed_raw: Vec<u8> = std.sys.Random.bytes(32)?
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { seed[i] = seed_raw[i] }
+    let cfg: tls.ClientConfig = tls.ClientConfig { server_name: name, roots: roots }
+    let fd: std.os.Fd = std.sys.Net.connect(addr, Option.None)?
+    // Socket.handshake требует non-blocking fd (pkg/http/h1/socket.blood).
+    let nb: bool = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !nb {
+        std.sys.Net.close_quiet(move fd)
+        fail std.sys.io(std.sys.IoKind.Invalid, "")
+    }
+    let now_wall: std.time.Timestamp = std.sys.Clock.wall()
+    let now_ms: u64 = std.sys.Clock.now() / 1_000_000
+    // Handshake.client потребляет fd на всех ветках.
+    let hs: tls.io.Handshake = tls.io.Handshake.client(cfg, fd, seed, now_wall, now_ms, 10_000)
+    let tls_deadline: u64 = std.sys.Clock.now() + 15_000_000_000
+    let sock: http.Socket = try { http.Socket.handshake(hs, tls_deadline)? } catch {
+        _ => fail std.sys.io(std.sys.IoKind.Invalid, "")
+    }
+    return sock
+}
+
+/// Сессия: транспорт + poll-цикл (ALSA fd + unix toggle + сигналы + WS-probe
+/// + таймеры) до возврата машины в IDLE или сигнала. d.state на входе —
+/// CONNECTING; микрофон открыт; upgrade-запрос в tx.
+priv fn daemon_session(mut d: Daemon, listen_raw: i32, watch: std.sys.SignalWatcher) -> SessionEnd
+    needs { std.sys.Host, UiBridge, FocusGuard, Sink, PcmDevice } fails { std.sys.IoError } {
+    // 1. Транспорт (блокирующе).
+    let sock: http.Socket = try { daemon_establish()? } catch {
+        std.sys.IoError { .. } => {
+            daemon_handle(mut d, .Failed(DaemonError.Transport))
+            return SessionEnd.Idle
+        },
+        _ => {
+            daemon_handle(mut d, .Failed(DaemonError.Transport))
+            return SessionEnd.Idle
+        },
+    }
+    defer http.Socket.close(move sock)
+    // 2. Upgrade-запрос в сокет. Отказ записи не фатален здесь: WS-probe
+    //    цикла поймает обрыв (EOF/ошибка транспорта) и завершит сессию.
+    let n_tx0: u64 = LiveTranscriber.tx_view(d.live).len()
+    let w0: u64 = std.sys.Clock.now()
+    let _wok: bool = try {
+        sock.write_all(LiveTranscriber.tx_view(d.live), w0 + 2_000_000_000)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => false,
+    }
+    LiveTranscriber.consume_tx(mut d.live, n_tx0)
+    // 3. Poller сессии: unix-лайнер + сигналы + ALSA fd.
+    let poller: std.sys.Poller = std.sys.Poll.open()?
+    std.sys.Poll.register(mut poller, listen_raw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+    let sig: Option<std.os.BorrowedFd> = std.sys.Signals.poll_fd(watch)
+    if sig is .Some {
+        let .Some(sb) = sig else { std.sys.Poll.close(mut poller)?; return SessionEnd.Idle }
+        std.sys.Poll.register_fd(mut poller, sb, std.sys.Token { raw: 2u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+    }
+    let alsa_fd: i32 = -1
+    if MicSource.is_open(d.mic) {
+        let mfd: i32 = try { MicSource.poll_fd(d.mic)? } catch {
+            MicError.NoDevice | MicError.PcmError | MicError.Underrun => -1,
+        }
+        if mfd >= 0 {
+            alsa_fd = mfd
+            std.sys.Poll.register(mut poller, alsa_fd, std.sys.Token { raw: 3u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+        }
+    }
+    let rbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536)
+    let mbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CHUNK_BYTES)
+    mbuf.resize(CHUNK_BYTES, 0)
+    let last_pcm: u64 = std.sys.Clock.now()
+    let saw_interim: bool = false
+    let mic_chunks: u64 = 0
+    let quit: bool = false
+    // Только SIGTERM/SIGINT. Возврат машины в IDLE — нормальное завершение
+    // сессии (daemon_session вернёт Idle, демон останется резидентным);
+    // раньше `quit` объединял оба случая, и каждая сессия роняла демон целиком.
+    let signaled: bool = false
+    while !quit {
+        let now: u64 = std.sys.Clock.now()
+        // Таймаут wait: слайс, урезанный дедлайном CONNECTING.
+        let timeout_ns: u64 = POLL_SLICE_MS * 1_000_000
+        if daemon_state(d) is .Connecting {
+            let cd: u64 = daemon_connect_deadline(d)
+            if cd > 0 && cd < now + timeout_ns { timeout_ns = cd - now }
+        }
+        let events: Vec<std.sys.PollEvent> = Vec.new<std.sys.PollEvent>()
+        let _nw: u64 = std.sys.Poll.wait(mut poller, mut events, Option.Some(timeout_ns))?
+        // ALSA-фд закрыт (финализация/ошибка) — снять регистрацию.
+        if alsa_fd >= 0 && !MicSource.is_open(d.mic) {
+            let _dg: bool = try { std.sys.Poll.deregister(mut poller, alsa_fd)?; true } catch {
+                std.sys.IoError { .. } => false
+            }
+            alsa_fd = -1
+        }
+        let i: u64 = 0
+        while i < events.len() {
+            let ev: std.sys.PollEvent = events[i]
+            if ev.token.raw == 2u64 && ev.readable {
+                let s: Option<std.sys.Signal> = std.sys.Signals.try_recv(watch)?
+                if s is .Some { quit = true; signaled = true }
+            }
+            if ev.token.raw == 1u64 && ev.readable {
+                let client_raw: i32 = daemon_accept_toggle(listen_raw)
+                if client_raw >= 0 {
+                    daemon_serve_toggle(mut d, client_raw)
+                }
+            }
+            if ev.token.raw == 3u64 && ev.readable && alsa_fd >= 0 {
+                let mout: [u8] = mbuf.slice_mut(0, CHUNK_BYTES)
+                let merr: Option<MicError> = try { MicSource.next_chunk(mut d.mic, mut mout)?; Option.None } catch {
+                    err => Option.Some(err)
+                }
+                if merr is .Some {
+                    let .Some(me) = merr else { break }
+                    daemon_handle(mut d, .Failed(daemon_mic_error_of(me)))
+                } else {
+                    last_pcm = std.sys.Clock.now()
+                    mic_chunks += 1
+                    let perr: Option<LiveError> = try {
+                        LiveTranscriber.push_pcm(mut d.live, mout)?
+                        LiveTranscriber.pump(mut d.live)?
+                        Option.None
+                    } catch {
+                        err => Option.Some(err)
+                    }
+                    if perr is .Some {
+                        let .Some(pe) = perr else { break }
+                        daemon_handle(mut d, .Failed(daemon_error_of(pe)))
+                    } else if daemon_autostop_hit(d) {
+                        daemon_handle(mut d, .LimitReached)
+                    }
+                }
+            }
+            i += 1
+            if quit { break }
+            if daemon_state(d) is .Idle { quit = true }
+        }
+        if quit { break }
+        // 4. WS-probe: чтение с коротким окном ожидания (WS_PROBE_WAIT_NS);
+        //    буферизованные байты отдаются сразу, иначе TimedOut. Дедлайн —
+        //    от свежего времени (к этому моменту Poll.wait уже отработал слайс).
+        if !(daemon_state(d) is .Idle) {
+            rbuf.clear()
+            let probe_deadline: u64 = std.sys.Clock.now() + WS_PROBE_WAIT_NS
+            let got: Option<u64> = try {
+                let n: u64 = sock.read(mut rbuf, 65_536, probe_deadline)?
+                Option.Some(n)
+            } catch {
+                std.sys.IoError { kind } => {
+                    if kind is std.sys.IoKind.TimedOut { Option.None } else { Option.Some(0u64) }
+                },
+                tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => Option.Some(0u64),
+            }
+            if got is .Some {
+                let .Some(n) = got else { break }
+                if n == 0u64 {
+                    // EOF транспорта — обрыв без close-кадра.
+                    let _eerr: Option<LiveError> = try { LiveTranscriber.eof(mut d.live)?; Option.None } catch {
+                        err => Option.Some(err)
+                    }
+                } else {
+                    let body: [u8] = rbuf.view_of()
+                    let _ferr: Option<LiveError> = try { LiveTranscriber.feed(mut d.live, body)?; Option.None } catch {
+                        err => Option.Some(err)
+                    }
+                }
+                // События сессии → DaemonEvents.
+                loop {
+                    let ev: Option<LiveEvent> = LiveTranscriber.poll_event(mut d.live, std.sys.Clock.now())
+                    match ev {
+                        .Some(le) => {
+                            match le {
+                                .Ready => {
+                                    daemon_handle(mut d, .Ready)
+                                    daemon_log("event=ready")
+                                },
+                                .Interim(t) => {
+                                    daemon_handle(mut d, .Interim(t))
+                                    if !saw_interim {
+                                        saw_interim = true
+                                        daemon_log("event=interim")
+                                    }
+                                },
+                                .Document(t) => daemon_handle(mut d, .Document(t)),
+                                .Final(t) => {
+                                    daemon_handle(mut d, .Final(t))
+                                    daemon_log("event=final")
+                                },
+                                .Error(e) => {
+                                    if e is .FinalizeTimeout {
+                                        daemon_handle(mut d, .FinalizeTimeout)
+                                        daemon_log("event=error ${daemon_error_message(DaemonError.FinalizeTimeout)}")
+                                    } else {
+                                        let de: DaemonError = daemon_error_of(e)
+                                        daemon_handle(mut d, .Failed(de))
+                                        daemon_log("event=error ${daemon_error_message(de)}")
+                                    }
+                                },
+                            }
+                            if daemon_state(d) is .Idle { quit = true }
+                            if quit { break }
+                        },
+                        .None => break,
+                    }
+                }
+            }
+        }
+        if quit { break }
+        // 5. TX в сокет (upgrade/кадры/close-эхо).
+        if LiveTranscriber.has_tx(d.live) {
+            let n_tx: u64 = LiveTranscriber.tx_view(d.live).len()
+            let wdead: u64 = std.sys.Clock.now() + 2_000_000_000
+            let wok: bool = try {
+                sock.write_all(LiveTranscriber.tx_view(d.live), wdead)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+                tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => false,
+            }
+            if !wok {
+                daemon_handle(mut d, .Failed(DaemonError.Transport))
+            } else {
+                LiveTranscriber.consume_tx(mut d.live, n_tx)
+            }
+            if daemon_state(d) is .Idle { quit = true }
+        }
+        // 6. Таймеры: CONNECTING-дедлайн и keepalive.
+        if quit { break }
+        if daemon_state(d) is .Connecting {
+            let cd: u64 = daemon_connect_deadline(d)
+            if cd > 0 && std.sys.Clock.now() >= cd {
+                daemon_handle(mut d, .ConnectTimeout)
+                if daemon_state(d) is .Idle { quit = true }
+            }
+        }
+        if daemon_state(d) is .Recording {
+            let now2: u64 = std.sys.Clock.now()
+            if now2 >= last_pcm + KEEPALIVE_INTERVAL_S * 1_000_000_000 {
+                daemon_handle(mut d, .KeepaliveTimer)
+                last_pcm = now2
+                if daemon_state(d) is .Idle { quit = true }
+            }
+        }
+    }
+    // Cleanup сессии: ALSA, TUI, poller. Сокет — defer.
+    let _mc: bool = daemon_close_mic(mut d)
+    UiBridge.close()
+    let _pc: bool = try { std.sys.Poll.close(mut poller)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    let dropped: u64 = LiveTranscriber.dropped(d.live)
+    let sent: u64 = LiveTranscriber.sent_bytes(d.live)
+    let _log: bool = try {
+        std.sys.Stdio.write_out("session end state=${daemon_state_name(daemon_state_byte(daemon_state(d)))} dropped=${dropped} sent=${sent} mic_chunks=${mic_chunks}\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if signaled { return SessionEnd.Signaled }
+    SessionEnd.Idle
+}

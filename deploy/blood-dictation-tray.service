@@ -1,0 +1,28 @@
+# Blood dictation tray icon — отдельный systemd user service.
+#
+# Запускает deploy/blood-tray.py (python-dbus, StatusNotifierItem). Иконка
+# появляется в трее Omarchy-шелла (виджет omarchy.tray хостит SNI через
+# Quickshell.Services.SystemTray). «Выйти из приложения» в меню иконки
+# останавливает демон и этот service.
+#
+# Blood не имеет D-Bus в stdlib, поэтому трей — отдельный helper; его жизненный
+# цикл независим от демона (иконка висит, пока service активен; «Выйти» гасит
+# оба). Ключ и расшифровка в трей не попадают.
+#
+# Установка:
+#   cp deploy/blood-dictation-tray.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now blood-dictation-tray
+
+[Unit]
+Description=Blood dictation tray icon
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /mnt/disk-e/vibecoding/Projects/blood-dictation/deploy/blood-tray.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

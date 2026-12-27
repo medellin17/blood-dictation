@@ -1,0 +1,39 @@
+/// Smoke на реальном микрофоне (Карточка 2): 10 кусков по 3200 B ≈ 1 с,
+/// пиковая амплитуда s16le (непустой сигнал). Entry пакета — main живого smoke
+/// (карточка 3); этот хелпер вызывается из main или запускается отдельно.
+/// Реальный ALSA в автотестах не используется — только здесь.
+namespace blood_dictation
+
+priv fn i16_abs(v: i16) -> i16 {
+    if v < 0 { return -v }
+    return v
+}
+
+pub fn mic_smoke_entry()
+    needs { Alsa, PcmDevice, std.sys.Stdio }
+    fails { MicError, std.sys.IoError } {
+    let src = MicSource.new(MIC_DEVICE_NAME, SAMPLE_RATE_HZ.to_u32(), 1)
+    MicSource.open(mut src)?
+    let fd: i32 = MicSource.poll_fd(src)?
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CHUNK_BYTES)
+    buf.resize(CHUNK_BYTES, 0)
+    let out: [u8] = buf.slice_mut(0, CHUNK_BYTES)
+    let began_ns = std.perf.now_ns()
+    let chunks: u64 = 10
+    let peak: i16 = 0
+    let i: u64 = 0
+    while i < chunks {
+        MicSource.next_chunk(mut src, mut out)?
+        let s: u64 = 0
+        while s + 1 < CHUNK_BYTES {
+            let raw: u16 = out[s].to_u16() | (out[s + 1].to_u16() << 8)
+            let magnitude: i16 = i16_abs(raw.to_i16())
+            if magnitude > peak { peak = magnitude }
+            s += 2
+        }
+        i += 1
+    }
+    let elapsed_ms: u64 = (std.perf.now_ns() - began_ns) / 1_000_000
+    std.sys.Stdio.write_out("chunks=${chunks} elapsed_ms=${elapsed_ms} peak=${peak} poll_fd=${fd}\n")?
+    MicSource.close(mut src)?
+}

@@ -1,0 +1,10 @@
+# Скомпилированный бинарник (blood build -o blood_dictation)
+/blood_dictation
+
+# Секреты и локальное окружение
+*.env
+!.env.example
+
+# Python (deploy/blood-tray.py)
+__pycache__/
+*.pyc

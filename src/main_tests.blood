@@ -1,0 +1,26 @@
+/// Карточка 4: регрессия диспетча режимов. `std.os.args()` возвращает
+/// аргументы **без имени программы** (std/os.blood: `./tool -l` → `["-l"]`),
+/// поэтому режим — `args[0]`. Баг (найден живым смоуком): чтение режима из
+/// `args[1]` роняло `--toggle` в `daemon_main` — toggle-клиент становился
+/// вторым демоном и топтал основной сокет.
+namespace blood_dictation
+
+test "app_mode_of: empty args means daemon" {
+    let args: Vec<str> = Vec.new<str>()
+    assert app_mode_of(args) == ""
+}
+
+test "app_mode_of: toggle mode from args[0]" {
+    let args: Vec<str> = ["--toggle"]
+    assert app_mode_of(args) == "--toggle"
+}
+
+test "app_mode_of: tui mode from args[0] with socket in args[1]" {
+    let args: Vec<str> = ["--tui", "/run/user/1000/blood-dictation-tui-42"]
+    assert app_mode_of(args) == "--tui"
+}
+
+test "app_mode_of: unknown mode stays unknown (daemon path)" {
+    let args: Vec<str> = ["--nonsense"]
+    assert app_mode_of(args) == "--nonsense"
+}
