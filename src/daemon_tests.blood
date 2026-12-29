@@ -551,6 +551,88 @@ test "handle: final pastes to target and closes TUI" {
     assert errors == 0
 }
 
+test "handle: WS close in FINALIZING pastes accumulated transcript" {
+    let ust = std.sync.Shared.new_mutex<UiFakeState>(UiFakeState {})
+    let uh = ust.share()
+    let fst = std.sync.Shared.new_mutex<FocusFakeState>(FocusFakeState {})
+    let fh = fst.share()
+    let pst = std.sync.Shared.new_mutex<PcmFakeState>(PcmFakeState {})
+    let ph = pst.share()
+    let sst = std.sync.Shared.new_mutex<SinkFakeState>(SinkFakeState {})
+    let sh = sst.share()
+    defer std.sync.Shared.release_mutex<UiFakeState>(move ust)
+    defer std.sync.Shared.release_mutex<FocusFakeState>(move fst)
+    defer std.sync.Shared.release_mutex<PcmFakeState>(move pst)
+    defer std.sync.Shared.release_mutex<SinkFakeState>(move sst)
+    provide {
+        UiFixture(move uh),
+        FocusFixture(move fh),
+        SinkFixture(move sh),
+        PcmFixture(move ph),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Fixed,
+    } {
+        std.sync.Shared.with_mutex<FocusFakeState, ()>(fst, |mut s: FocusFakeState| { s.addr = "0xabcd" })
+        let d = daemon_new("k", "SMART", SESSION_PCM_BYTES)
+        daemon_handle(mut d, .Toggle)
+        test_ready_live(mut d)
+        daemon_handle(mut d, .Ready)
+        // inputTranscription от сервера уже пришёл, а turnComplete — нет.
+        d.live.doc = "готовый текст"
+        daemon_handle(mut d, .Toggle)
+        assert daemon_state(d) is .Finalizing
+        daemon_handle(mut d, .Failed(.Closed { code: 1011 }))
+        assert daemon_state(d) is .Idle
+    }
+    let delivers: u64 = std.sync.Shared.with_mutex<SinkFakeState, u64>(sst, |mut s: SinkFakeState| -> u64 { s.deliver_calls })
+    let last_text: str = std.sync.Shared.with_mutex<SinkFakeState, str>(sst, |mut s: SinkFakeState| -> str { s.last_text.clone() })
+    let last_addr: str = std.sync.Shared.with_mutex<SinkFakeState, str>(sst, |mut s: SinkFakeState| -> str { s.last_addr.clone() })
+    let errors: u64 = std.sync.Shared.with_mutex<UiFakeState, u64>(ust, |mut s: UiFakeState| -> u64 { s.error_count })
+    let closes: u64 = std.sync.Shared.with_mutex<UiFakeState, u64>(ust, |mut s: UiFakeState| -> u64 { s.close_count })
+    assert delivers == 1
+    assert last_text == "готовый текст"
+    assert last_addr == "0xabcd"
+    assert errors == 0
+    assert closes == 1
+}
+
+test "handle: WS close in FINALIZING without transcript — error, no paste" {
+    let ust = std.sync.Shared.new_mutex<UiFakeState>(UiFakeState {})
+    let uh = ust.share()
+    let fst = std.sync.Shared.new_mutex<FocusFakeState>(FocusFakeState {})
+    let fh = fst.share()
+    let pst = std.sync.Shared.new_mutex<PcmFakeState>(PcmFakeState {})
+    let ph = pst.share()
+    let sst = std.sync.Shared.new_mutex<SinkFakeState>(SinkFakeState {})
+    let sh = sst.share()
+    defer std.sync.Shared.release_mutex<UiFakeState>(move ust)
+    defer std.sync.Shared.release_mutex<FocusFakeState>(move fst)
+    defer std.sync.Shared.release_mutex<PcmFakeState>(move pst)
+    defer std.sync.Shared.release_mutex<SinkFakeState>(move sst)
+    provide {
+        UiFixture(move uh),
+        FocusFixture(move fh),
+        SinkFixture(move sh),
+        PcmFixture(move ph),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Fixed,
+    } {
+        std.sync.Shared.with_mutex<FocusFakeState, ()>(fst, |mut s: FocusFakeState| { s.addr = "0xabcd" })
+        let d = daemon_new("k", "SMART", SESSION_PCM_BYTES)
+        daemon_handle(mut d, .Toggle)
+        test_ready_live(mut d)
+        daemon_handle(mut d, .Ready)
+        daemon_handle(mut d, .Toggle)
+        assert daemon_state(d) is .Finalizing
+        daemon_handle(mut d, .Failed(.Closed { code: 1011 }))
+        assert daemon_state(d) is .Idle
+    }
+    let delivers: u64 = std.sync.Shared.with_mutex<SinkFakeState, u64>(sst, |mut s: SinkFakeState| -> u64 { s.deliver_calls })
+    let last_err: str = std.sync.Shared.with_mutex<UiFakeState, str>(ust, |mut s: UiFakeState| -> str { s.last_error.clone() })
+    assert delivers == 0
+    assert last_err == "WebSocket закрыт кодом 1011"
+}
+
 test "handle: stop toggle re-captures target — paste goes to current window" {
     let ust = std.sync.Shared.new_mutex<UiFakeState>(UiFakeState {})
     let uh = ust.share()

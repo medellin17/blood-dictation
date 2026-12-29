@@ -2,6 +2,21 @@
 
 append-only; новые записи сверху. Дата, источник (`файл:строка`/journal/живой тест).
 
+## 2026-12-29 — стоп после диктовки молча не вставил и не скопировал текст
+- Симптом: расшифровка шла (interim), второй CTRL+SPACE → `FINALIZING`, но
+  вставки нет, буфер обмена не обновлён; Ctrl+V/Super+V вставляют старое.
+- Корень: Gemini закрыл WS кодом `1011` до `turnComplete` (`17:58:11`);
+  `daemon_finalizing_effects(.Failed)` не использовал накопленный
+  `LiveTranscriber.text`, а `event=error` не логировал close reason; кроме
+  того `UiBridge.close()` на stop выставлял `dead=true`, поэтому
+  `UiBridge.error()` позже молча возвращался без кадра `'E'`.
+- Фикс: при обрыве в `FINALIZING` вставляется последний `inputTranscription`
+  (как при `FinalizeTimeout`), без текста — error-путь; `event=error` пишет
+  `reason=` через `log_sanitize_reason`; `UiBridge.error()` переоткрывает
+  резидентный OSD для показа `'E'`. Источник: journal 29.12 17:57:43–17:58:11,
+  `src/daemon.blood`, `src/main.blood`, `src/uibridge.blood`,
+  `src/daemon_tests.blood`, `blood test` 66/66.
+
 ## 2026-12-29 — первый запуск WS 1007 / повторное нажатие не подключает
 - Симптом: первый запуск падает с `WebSocket закрыт кодом 1007`; повторное
   нажатие показывает CONNECTING и возвращается в IDLE / висит ~12 с.

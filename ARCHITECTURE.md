@@ -34,7 +34,8 @@ CTRL+SPACE → --toggle → Unix-сокет → Daemon.handle(.Toggle)
 → Ready (setupComplete) → Recording → activityStart → pre-roll → PCM 3200 B
 → повторный CTRL+SPACE → Finalizing (перезахват target — текущее окно,
   activityEnd, мик. закрыт, OSD закрыт сразу)
-→ Final → Sink.deliver (wl-copy → проверка → focus → wtype Ctrl+V) → Idle
+→ Final (или обрыв WS до turnComplete → последний inputTranscription)
+  → Sink.deliver (wl-copy → проверка → focus → wtype Ctrl+V) → Idle
 ```
 
 ## Компоненты и границы (seam'ы)
@@ -95,6 +96,14 @@ CTRL+SPACE → --toggle → Unix-сокет → Daemon.handle(.Toggle)
   Целевое окно фиксируется на старте и перезахватывается на toggle-стопе в
   `RECORDING` (`FocusGuard.capture_target`): переключение в другое окно во
   время диктовки вставляет текст в окно, где нажат стоп, а не в окно старта.
+  Если сервер закрыл WS в `FINALIZING` до `turnComplete` (например, `1011`),
+  вставляется последний `inputTranscription` (`LiveTranscriber.text`), как при
+  `FinalizeTimeout`; без текста — error-путь без вставки.
+- **Ошибка после stop видна в OSD:** `UiBridge.close()` на stop закрывает OSD
+  и помечает состояние `dead`; при ошибке финализации `UiBridge.error()`
+  переоткрывает резидентный OSD (`ui_open_session`), показывает кадр `'E'`
+  с dwell ≥2 с и только затем закрывает соединение; legacy TUI ради ошибки
+  не поднимается.
 - **Ошибки типизированы** (`DaemonError`, `LiveError`, `MicError`) и рендерятся
   без URL/ключа (`daemon_error_message`, `map_error`).
 

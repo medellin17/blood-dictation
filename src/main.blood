@@ -793,7 +793,9 @@ priv fn daemon_session_attempt(mut d: Daemon, listen_raw: i32, watch: std.sys.Si
                                         if daemon_handle_connect_failure(mut d, de, key) { restart_requested = true }
                                     } else {
                                         daemon_handle(mut d, .Failed(de))
-                                        daemon_log("event=error ${daemon_error_message(de)}")
+                                        let reason: str = log_sanitize_reason(LiveTranscriber.close_reason(d.live), key)
+                                        let suffix: str = if reason.len() > 0u64 { " reason=${reason}" } else { "" }
+                                        daemon_log("event=error ${daemon_error_message(de)}${suffix}")
                                     }
                                 }
                             },

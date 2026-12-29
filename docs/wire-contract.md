@@ -874,3 +874,13 @@ Blood requires Clang 16+»). Причина: без компилятора `bloo
   (`event=restart`, `transport warm_hit=false attempt=1`, `event=ready`).
 - `ConnectTimeout` — `event=error` один раз; ошибки `feed/eof` обрабатываются
   (ранее терялись). Источник: `src/main.blood`.
+- **Обрыв WS в `FINALIZING` (1011 до `turnComplete`, 29.12 17:58:11):** сервер
+  закрывает сессию после stop и до финального кадра; `live_handle_closed`
+  отдаёт `LiveEvent.Error(Closed{1011})`, `t.doc` сохраняется. Демон в
+  `FINALIZING + .Failed` вставляет последний `LiveTranscriber.text(d.live)`
+  (аналогично `FinalizeTimeout`), при пустом тексте — error-путь без вставки;
+  `event=error` в `main.blood` дописывает санитизированный `reason=`. После
+  `UiBridge.close()` на stop `UiBridge.error()` переоткрывает резидентный OSD,
+  иначе ошибка терялась из-за `dead=true`. Источник: journal 29.12
+  12:50:55/17:56:49/17:58:11, `src/daemon.blood`, `src/main.blood`,
+  `src/uibridge.blood`, `src/daemon_tests.blood`.

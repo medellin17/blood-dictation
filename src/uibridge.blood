@@ -111,114 +111,122 @@ pub fn ui_foot_state_new_local() -> std.sync.Mutex<UiFootState> {
     std.sync.Mutex.new<UiFootState>(UiFootState { queue: Vec.new<Vec<u8>>(), resident_enabled: false })
 }
 
+/// Открыть OSD-сессию: резидентный Quickshell или fallback-оверлей.
+/// Выносится из слоя, чтобы `error()` мог переоткрыть резидентный OSD после
+/// `close()` на stop (когда состояние уже dead).
+priv fn ui_open_session(st: view std.sync.Mutex<UiFootState>, state: DaemonState, text: str) -> bool
+    needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let state_byte: u8 = daemon_state_byte(state)
+    // 1. Резидентный OSD в Omarchy shell (Quickshell SocketServer на
+    //    фиксированном пути): без per-session процесса и Python/GTK.
+    let rpath: str = ""
+    let rp_opt: Option<str> = osd_resident_socket_path()
+    if rp_opt is .Some {
+        let .Some(rp) = rp_opt else { return false }
+        rpath = rp.clone()
+    }
+    let resident_enabled: bool = std.sync.Mutex.with<UiFootState, bool>(st, |mut s: UiFootState| -> bool { s.resident_enabled })
+    if resident_enabled && rpath.len() > 0u64 {
+        let rfd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Unix.connect(rpath)?) } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let attached_resident: bool = match move rfd_opt {
+            .Some(rfd) => {
+                let raw: i32 = std.os.into_raw(move rfd)
+                std.sync.Mutex.with<UiFootState, ()>(st, |mut s: UiFootState| {
+                    s.listen_fd = -1
+                    s.tui_fd = raw
+                    s.attached = true
+                    s.spawned = true
+                    s.dead = false
+                    s.resident = true
+                    s.sock = ""
+                    s.snap_state = state_byte
+                    s.snap_text = text.clone()
+                    s.queue = Vec.new<Vec<u8>>()
+                })
+                let ok: bool = ui_write_hex(raw, ui_snapshot_frame(state_byte, text))
+                if !ok {
+                    let fd: std.os.Fd = std.os.from_raw(raw)
+                    let _c: bool = try { std.sys.Net.close(move fd)?; true } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    std.sync.Mutex.with<UiFootState, ()>(st, |mut s: UiFootState| {
+                        s.dead = true
+                        s.attached = false
+                        s.spawned = false
+                        s.tui_fd = -1
+                        s.resident = false
+                    })
+                    return false
+                }
+                true
+            },
+            .None => false,
+        }
+        if attached_resident { return true }
+    }
+    // 2. Fallback: per-session Python/GTK4 оверлей (как раньше).
+    let path: Option<str> = tui_socket_path()
+    if path is .None { return false }
+    let .Some(sock) = path else { return false }
+    // Stale-сокет: отсутствие — не ошибка.
+    let _gone: bool = try { std.sys.Fs.remove(sock)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    let outcome: UiSpawnOutcome = try { ui_spawn_inner(sock, state_byte, text)? } catch {
+        std.sys.IoError { .. } => UiSpawnOutcome.Refused
+    }
+    match outcome {
+        .Attached { listen_fd, tui_fd } => {
+            std.sync.Mutex.with<UiFootState, ()>(st, |mut s: UiFootState| {
+                s.listen_fd = listen_fd
+                s.tui_fd = tui_fd
+                s.attached = true
+                s.spawned = true
+                s.dead = false
+                s.sock = sock.clone()
+                s.snap_state = state_byte
+                s.snap_text = text.clone()
+                s.resident = false
+                s.queue = Vec.new<Vec<u8>>()
+            })
+            true
+        },
+        .Detached { listen_fd } => {
+            std.sync.Mutex.with<UiFootState, ()>(st, |mut s: UiFootState| {
+                s.listen_fd = listen_fd
+                s.tui_fd = -1
+                s.attached = false
+                s.spawned = true
+                s.dead = false
+                s.sock = sock.clone()
+                s.snap_state = state_byte
+                s.snap_text = text.clone()
+                s.resident = false
+                s.queue = Vec.new<Vec<u8>>()
+            })
+            true
+        },
+        .Refused => {
+            std.sync.Mutex.with<UiFootState, ()>(st, |mut s: UiFootState| {
+                s.dead = true
+                s.attached = false
+                s.spawned = false
+                s.listen_fd = -1
+                s.tui_fd = -1
+                s.resident = false
+            })
+            false
+        },
+    }
+}
+
 layer UiBridge.Foot(move st: std.sync.Mutex<UiFootState>): UiBridge
     needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Clock } {
 
     fn spawn(state: DaemonState, text: str) -> bool {
-        let state_byte: u8 = daemon_state_byte(state)
-        // 1. Резидентный OSD в Omarchy shell (Quickshell SocketServer на
-        //    фиксированном пути): без per-session процесса и Python/GTK.
-        let rpath: str = ""
-        let rp_opt: Option<str> = osd_resident_socket_path()
-        if rp_opt is .Some {
-            let .Some(rp) = rp_opt else { return false }
-            rpath = rp.clone()
-        }
-        let resident_enabled: bool = std.sync.Mutex.with<UiFootState, bool>(st, |mut s: UiFootState| -> bool { s.resident_enabled })
-        if resident_enabled && rpath.len() > 0u64 {
-            let rfd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Unix.connect(rpath)?) } catch {
-                std.sys.IoError { .. } => Option.None,
-            }
-            let attached_resident: bool = match move rfd_opt {
-                .Some(rfd) => {
-                    let raw: i32 = std.os.into_raw(move rfd)
-                    std.sync.Mutex.with<UiFootState, ()>(st, |mut s: UiFootState| {
-                        s.listen_fd = -1
-                        s.tui_fd = raw
-                        s.attached = true
-                        s.spawned = true
-                        s.dead = false
-                        s.resident = true
-                        s.sock = ""
-                        s.snap_state = state_byte
-                        s.snap_text = text.clone()
-                        s.queue = Vec.new<Vec<u8>>()
-                    })
-                    let ok: bool = ui_write_hex(raw, ui_snapshot_frame(state_byte, text))
-                    if !ok {
-                        let fd: std.os.Fd = std.os.from_raw(raw)
-                        let _c: bool = try { std.sys.Net.close(move fd)?; true } catch {
-                            std.sys.IoError { .. } => false
-                        }
-                        std.sync.Mutex.with<UiFootState, ()>(st, |mut s: UiFootState| {
-                            s.dead = true
-                            s.attached = false
-                            s.spawned = false
-                            s.tui_fd = -1
-                            s.resident = false
-                        })
-                        return false
-                    }
-                    true
-                },
-                .None => false,
-            }
-            if attached_resident { return true }
-        }
-        // 2. Fallback: per-session Python/GTK4 оверлей (как раньше).
-        let path: Option<str> = tui_socket_path()
-        if path is .None { return false }
-        let .Some(sock) = path else { return false }
-        // Stale-сокет: отсутствие — не ошибка.
-        let _gone: bool = try { std.sys.Fs.remove(sock)?; true } catch {
-            std.sys.IoError { .. } => false
-        }
-        let outcome: UiSpawnOutcome = try { ui_spawn_inner(sock, state_byte, text)? } catch {
-            std.sys.IoError { .. } => UiSpawnOutcome.Refused
-        }
-        match outcome {
-            .Attached { listen_fd, tui_fd } => {
-                std.sync.Mutex.with<UiFootState, ()>(st, |mut s: UiFootState| {
-                    s.listen_fd = listen_fd
-                    s.tui_fd = tui_fd
-                    s.attached = true
-                    s.spawned = true
-                    s.dead = false
-                    s.sock = sock.clone()
-                    s.snap_state = state_byte
-                    s.snap_text = text.clone()
-                    s.resident = false
-                    s.queue = Vec.new<Vec<u8>>()
-                })
-                true
-            },
-            .Detached { listen_fd } => {
-                std.sync.Mutex.with<UiFootState, ()>(st, |mut s: UiFootState| {
-                    s.listen_fd = listen_fd
-                    s.tui_fd = -1
-                    s.attached = false
-                    s.spawned = true
-                    s.dead = false
-                    s.sock = sock.clone()
-                    s.snap_state = state_byte
-                    s.snap_text = text.clone()
-                    s.resident = false
-                    s.queue = Vec.new<Vec<u8>>()
-                })
-                true
-            },
-            .Refused => {
-                std.sync.Mutex.with<UiFootState, ()>(st, |mut s: UiFootState| {
-                    s.dead = true
-                    s.attached = false
-                    s.spawned = false
-                    s.listen_fd = -1
-                    s.tui_fd = -1
-                    s.resident = false
-                })
-                false
-            },
-        }
+        ui_open_session(st, state, text)
     }
 
     fn tick() {
@@ -272,7 +280,19 @@ layer UiBridge.Foot(move st: std.sync.Mutex<UiFootState>): UiBridge
 
     fn error(msg: str) {
         let dead: bool = std.sync.Mutex.with<UiFootState, bool>(st, |mut s: UiFootState| -> bool { s.dead })
-        if dead { return () }
+        if dead {
+            // Stop закрывает OSD сразу (UiBridge.close → dead); ошибка
+            // финализации (например, WS 1011) приходит позже. Для резидентного
+            // OSD переоткрываем соединение, чтобы показать причину вместо
+            // тихого отказа; legacy TUI ради ошибки не поднимаем.
+            let rp_opt: Option<str> = osd_resident_socket_path()
+            let resident_enabled: bool = std.sync.Mutex.with<UiFootState, bool>(st, |mut s: UiFootState| -> bool { s.resident_enabled })
+            if resident_enabled && rp_opt is .Some {
+                let _ok: bool = ui_open_session(st, .Idle, "")
+            }
+            let still_dead: bool = std.sync.Mutex.with<UiFootState, bool>(st, |mut s: UiFootState| -> bool { s.dead })
+            if still_dead { return () }
+        }
         let attached: bool = try { ui_lazy_attach(st)? } catch {
             std.sys.IoError { .. } => false
         }

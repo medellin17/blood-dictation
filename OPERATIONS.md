@@ -90,8 +90,11 @@ ls -la /run/user/1000/blood-dictation-osd.sock   # сокет резидентн
 
 Типовые проблемы:
 - **`WebSocket закрыт кодом 1011`** — сервер Gemini закрыл сессию (internal
-  error), не наш транспорт; демон возвращается в IDLE. Если повторяется —
-  зафиксировать время и смотреть журнал; авторетрая пока нет.
+  error / лимит, `429/5xx`), не наш транспорт; в журнале теперь пишется
+  санитизированный `reason=...`. В `CONNECTING` есть один авто-retry на свежем
+  сокете; в `RECORDING`/`FINALIZING` демон возвращается в IDLE, но если до
+  обрыва пришёл `inputTranscription`, текст вставляется как при таймауте
+  финализации. Если повторяется — зафиксировать время и `reason` из журнала.
 - **`StatusNotifierWatcher не найден`** — устаревший/ранний старт трея; текущая
   версия повторяет регистрацию. Проверка:
   `gdbus call --session --dest org.kde.StatusNotifierWatcher --object-path /StatusNotifierWatcher --method org.freedesktop.DBus.Properties.Get org.kde.StatusNotifierWatcher RegisteredStatusNotifierItems`

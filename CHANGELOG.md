@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-29 — страховка текста при обрыве WS на финализации
+
+- При закрытии WS сервером (например, `1011` до `turnComplete`) в
+  `FINALIZING` вставляется последний `inputTranscription`, как при
+  `FinalizeTimeout`; без текста — error-путь без вставки.
+- `event=error` дописывает санитизированный `reason=`; `UiBridge.error()`
+  переоткрывает резидентный OSD после `close()` на stop, чтобы ошибка была
+  видна, а не терялась из-за `dead=true`.
+- `blood check` ok, `blood lint` 7 advice, `blood test` 66/66, сборка ok;
+  сервис перезапущен. Источник: `src/daemon.blood`, `src/main.blood`,
+  `src/uibridge.blood`, `src/daemon_tests.blood`, journal 17:57:43–17:58:11.
+
 ## 2026-12-27 — вставка в окно, где нажат стоп
 
 - Целевое окно перезахватывается на повторном CTRL+SPACE в `RECORDING`: если

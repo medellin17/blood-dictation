@@ -541,7 +541,15 @@ priv fn daemon_finalizing_effects(mut d: Daemon, event: DaemonEvent)
             daemon_deliver_or_error(mut d, text)
         },
         .Failed(e) | .FailedTerminal(e) => {
-            // Обрыв WS / deliver_error: error + dwell + Close, текст не вставляется.
+            // Обрыв WS (например, 1011 от Gemini) часто приходит до
+            // turnComplete: вставляем последний inputTranscription, как при
+            // FinalizeTimeout, чтобы не терять уже расшифрованную речь.
+            // Без текста — error-путь без вставки.
+            let text: str = LiveTranscriber.text(d.live)
+            if text.len() > 0u64 {
+                daemon_deliver_or_error(mut d, text)
+                return ()
+            }
             UiBridge.error(daemon_error_message(e))
             d.state = .Idle
         },
