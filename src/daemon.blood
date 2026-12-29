@@ -15,6 +15,8 @@ pub const ATTACH_TIMEOUT_MS: u64 = 500
 pub const TUI_ERROR_DWELL_MS: u64 = 2000
 /// Суммарный таймаут доставки (PLAN seam 5: «≤2 с»).
 pub const DELIVER_TIMEOUT_MS: u64 = 2000
+/// Максимум автоматических повторов подключения на одну сессию.
+pub const MAX_CONNECT_RETRIES: u64 = 1
 /// Подтверждение фокуса (PLAN seam 4: «≤300 мс»).
 pub const FOCUS_CONFIRM_MS: u64 = 300
 /// Троттл перерисовки TUI (PLAN seam 3: «не чаще 10 Гц»).
@@ -60,7 +62,8 @@ pub enum DaemonError {
     FocusLost,
     /// Операция не допустима в текущей фазе.
     InvalidPhase,
-    /// Пользователь отменил подключение (toggle в CONNECTING).
+    /// Пользователь отменил подключение (крестик OSD / `--cancel`; toggle в
+    /// CONNECTING теперь перезапускает попытку).
     Cancelled,
     /// Таймаут CONNECTING (10 с).
     ConnectTimeout,
@@ -84,6 +87,10 @@ pub enum DaemonEvent {
     Final(str),
     /// Typed-ошибка (микрофон или WS).
     Failed(DaemonError),
+    /// Retry-кандидат в CONNECTING: переход остаётся CONNECTING.
+    RetryableFailure(DaemonError),
+    /// Терминальный отказ в обход retry-решения (например, отказ restart).
+    FailedTerminal(DaemonError),
     /// Таймаут CONNECTING (10 с).
     ConnectTimeout,
     /// Отмена пользователем (крестик OSD / `--cancel`): тихо в IDLE, без
@@ -95,6 +102,28 @@ pub enum DaemonEvent {
     LimitReached,
     /// Пауза PCM: keepalive-кадр тишины.
     KeepaliveTimer,
+}
+
+/// Решение об автоматическом повторе подключения (чистая функция).
+@derive(std.Eq, std.Show, Copy)
+pub enum RetryDecision {
+    Retry,
+    Fail,
+}
+
+/// Allowlist transient-ошибок CONNECTING: 1007 (живой кейс 29.12), 1011,
+/// 1015, обрыв/ошибка транспорта. 1008 (ключ/квота/inactivity), 1000/1002/
+/// 1005, MalformedServer, ConnectTimeout и ошибки микрофона не ретраятся.
+pub fn daemon_retry_decision(err: DaemonError, retries_left: u64) -> RetryDecision {
+    if retries_left == 0u64 { return .Fail }
+    return match err {
+        .Closed { code } => {
+            if code == 1007u16 || code == 1011u16 || code == 1015u16 { .Retry } else { .Fail }
+        },
+        .Disconnected => .Retry,
+        .Transport => .Retry,
+        _ => .Fail,
+    }
 }
 
 /// Чистая таблица переходов (PLAN строки 64-79). предполагает guard «ключ есть»
@@ -110,10 +139,15 @@ pub fn daemon_next(state: DaemonState, event: DaemonEvent) -> DaemonState {
         .Connecting => match event {
             // Ready (setupComplete) → RECORDING.
             .Ready => .Recording,
-            // Toggle / отмена / ошибка / таймаут → IDLE (закрыть WS/ALSA).
-            .Toggle => .Idle,
+            // Вариант C: Toggle в CONNECTING перезапускает попытку (остаёмся
+            // в CONNECTING, restart_gen растёт в эффекте). Отмена — Cancel.
+            .Toggle => .Connecting,
             .Cancel => .Idle,
+            // Авто-retry: остаёмся в CONNECTING.
+            .RetryableFailure(_) => .Connecting,
+            // Терминальные ошибки / таймаут → IDLE.
             .Failed(_) => .Idle,
+            .FailedTerminal(_) => .Idle,
             .ConnectTimeout => .Idle,
             // PcmChunk — пре-ролл, состояние не меняется.
             _ => .Connecting,
@@ -124,8 +158,9 @@ pub fn daemon_next(state: DaemonState, event: DaemonEvent) -> DaemonState {
             .LimitReached => .Finalizing,
             // Отмена — тихо в IDLE, сессия закрывается без вставки.
             .Cancel => .Idle,
-            // Ошибка (микрофон/WS) → IDLE, не вставлять.
+            // Ошибка (микрофон/WS) → IDLE, не вставлять; retry только в Connecting.
             .Failed(_) => .Idle,
+            .FailedTerminal(_) => .Idle,
             // PcmChunk / KeepaliveTimer / Interim / Document — остаёмся.
             _ => .Recording,
         },
@@ -135,6 +170,7 @@ pub fn daemon_next(state: DaemonState, event: DaemonEvent) -> DaemonState {
             .FinalizeTimeout => .Idle,
             // Ошибка / отмена → IDLE, текст не вставляется.
             .Failed(_) => .Idle,
+            .FailedTerminal(_) => .Idle,
             .Cancel => .Idle,
             // Повторный Toggle — остаёмся в FINALIZING (ответ байтом FINALIZING,
             // новой сессии нет; SPEC §4,PLAN строка 76).
@@ -221,6 +257,10 @@ pub struct Daemon {
     priv autostop_limit: u64,
     /// Дедлайн CONNECTING (монотонные ns демона); 0 — нет.
     priv connect_deadline_ns: u64,
+    /// Остаток авто-retry на текущую попытку подключения.
+    priv retries_left: u64,
+    /// Счётчик запросов на перезапуск попытки (Toggle/Retry в CONNECTING).
+    priv restart_gen: u64,
 }
 
 /// Новый демон в IDLE. `autostop_limit` — инъектируемый потолок байт.
@@ -233,6 +273,8 @@ pub fn daemon_new(key: str, mode: str, autostop_limit: u64) -> Daemon {
         has_key: key.len() > 0,
         autostop_limit,
         connect_deadline_ns: 0,
+        retries_left: 0,
+        restart_gen: 0,
     }
 }
 
@@ -252,6 +294,12 @@ pub fn daemon_target(d: Daemon) -> Option<str> {
 
 /// Дедлайн CONNECTING (монотонные ns); poll-цикл шлёт ConnectTimeout после него.
 pub fn daemon_connect_deadline(d: Daemon) -> u64 { d.connect_deadline_ns }
+
+/// Поколение запросов на перезапуск попытки подключения.
+pub fn daemon_restart_gen(d: Daemon) -> u64 { d.restart_gen }
+
+/// Остаток авто-retry (диагностика/тесты).
+pub fn daemon_retries_left(d: Daemon) -> u64 { d.retries_left }
 
 /// Автостоп: в RECORDING и отправлено байт ≥ инъектируемого лимита
 /// (PLAN строки 97-99: лимит по отправленным байтам, не по wall-clock).
@@ -277,7 +325,20 @@ pub fn daemon_handle(mut d: Daemon, event: DaemonEvent)
     }
     match cur {
         .Idle => daemon_idle_effects(mut d, event),
-        .Connecting => daemon_connecting_effects(mut d, event),
+        .Connecting => {
+            // Решение retry принимает чистая функция; выбранное событие
+            // RetryableFailure идёт через таблицу (Connecting → Connecting).
+            match event {
+                .Failed(e) => {
+                    if daemon_retry_decision(e, d.retries_left) is .Retry {
+                        daemon_connecting_effects(mut d, .RetryableFailure(e))
+                    } else {
+                        daemon_connecting_effects(mut d, .Failed(e))
+                    }
+                },
+                _ => daemon_connecting_effects(mut d, event),
+            }
+        },
         .Recording => daemon_recording_effects(mut d, event),
         .Finalizing => daemon_finalizing_effects(mut d, event),
     }
@@ -291,6 +352,8 @@ priv fn daemon_idle_effects(mut d: Daemon, event: DaemonEvent)
     let cur: DaemonState = d.state
     let next: DaemonState = daemon_next(cur, event)
     if event is .Toggle {
+        // Новая сессия из IDLE: восстановить лимит авто-retry.
+        d.retries_left = MAX_CONNECT_RETRIES
         // 1. Микрофон — ПЕРВЫМ: cap-буфер начинает копить пре-ролл до сети/TUI
         //    (PLAN line 66); ничто синхронное не должно задерживать захват.
         let merr: Option<MicError> = try { MicSource.open(mut d.mic)?; Option.None } catch {
@@ -332,10 +395,11 @@ priv fn daemon_idle_effects(mut d: Daemon, event: DaemonEvent)
 }
 
 /// CONNECTING: Ready → RECORDING (activityStart и выливка пре-ролла уже
-/// выполнены внутри LiveTranscriber перед выдачей Ready). Toggle / ошибка /
-/// таймаут → IDLE: закрыть ALSA, error + dwell + Close (PLAN line 70).
+/// выполнены внутри LiveTranscriber перед выдачей Ready). Toggle → перезапуск
+/// попытки (вариант C), RetryableFailure → авто-retry, Cancel/ошибка/таймаут →
+/// IDLE (закрыть ALSA, error + dwell + Close).
 priv fn daemon_connecting_effects(mut d: Daemon, event: DaemonEvent)
-    needs { UiBridge, PcmDevice } {
+    needs { UiBridge, PcmDevice, std.sys.Clock } {
     let cur: DaemonState = d.state
     let next: DaemonState = daemon_next(cur, event)
     match event {
@@ -343,9 +407,22 @@ priv fn daemon_connecting_effects(mut d: Daemon, event: DaemonEvent)
             d.state = next
             UiBridge.state(next)
         },
-        .Toggle | .Cancel => {
+        .Toggle | .RetryableFailure(_) => {
+            // Перезапуск попытки: микрофон, target и OSD сохраняются; main
+            // увидит смену restart_gen, закроет сокет и поднимет новый.
+            match event {
+                .RetryableFailure(_) => {
+                    if d.retries_left > 0u64 { d.retries_left -= 1u64 }
+                },
+                _ => (),
+            }
+            d.connect_deadline_ns = std.sys.Clock.now() + CONNECT_TIMEOUT_S * 1_000_000_000
+            d.restart_gen += 1u64
+            d.state = next
+        },
+        .Cancel => {
             // Явная отмена пользователем — закрыть OSD сразу, без 2-секундного
-            // error-dwell (иначе окно «висит» на повторном CTRL+SPACE/крестике).
+            // error-dwell.
             let _cl: bool = daemon_close_mic(mut d)
             d.target_addr = Option.None
             UiBridge.close()
@@ -357,7 +434,7 @@ priv fn daemon_connecting_effects(mut d: Daemon, event: DaemonEvent)
             UiBridge.error(daemon_error_message(DaemonError.ConnectTimeout))
             d.state = .Idle
         },
-        .Failed(e) => {
+        .Failed(e) | .FailedTerminal(e) => {
             let _cl: bool = daemon_close_mic(mut d)
             d.target_addr = Option.None
             UiBridge.error(daemon_error_message(e))
@@ -436,7 +513,7 @@ priv fn daemon_recording_effects(mut d: Daemon, event: DaemonEvent)
             }
             d.state = next
         },
-        .Failed(e) => {
+        .Failed(e) | .FailedTerminal(e) => {
             let _cl: bool = daemon_close_mic(mut d)
             d.target_addr = Option.None
             UiBridge.error(daemon_error_message(e))
@@ -463,7 +540,7 @@ priv fn daemon_finalizing_effects(mut d: Daemon, event: DaemonEvent)
             let text: str = LiveTranscriber.text(d.live)
             daemon_deliver_or_error(mut d, text)
         },
-        .Failed(e) => {
+        .Failed(e) | .FailedTerminal(e) => {
             // Обрыв WS / deliver_error: error + dwell + Close, текст не вставляется.
             UiBridge.error(daemon_error_message(e))
             d.state = .Idle

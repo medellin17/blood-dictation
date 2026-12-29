@@ -856,3 +856,21 @@ Blood requires Clang 16+»). Причина: без компилятора `bloo
 - Система: `/usr/include/alsa/asoundlib.h`, `/usr/include/alsa/pcm.h`,
   `/usr/lib/libasound.so.2` (ldconfig).
 - Проект: `SPEC.md`, `PLAN.md` (Карточка 1).
+### 9.9 Стабильность CONNECTING (2026-12-29)
+
+- `Toggle` в `CONNECTING` — перезапуск попытки (не отмена); отмена — `Cancel`/
+  `--cancel`. Попытка на свежем сокете, `ChunkQueue` сохраняется
+  (`LiveTranscriber.restart`). Источник: `src/daemon.blood`, `src/main.blood`,
+  `src/live.blood`, тест `handle: toggle in CONNECTING restarts...`.
+- Авто-retry×1 в `CONNECTING` для `Closed {1007,1011,1015}`, `Disconnected`,
+  `Transport`; `1008`/прочие коды, `MalformedServer`, `ConnectTimeout`,
+  микрофон не ретраятся; отказ `LiveTranscriber.restart` — `FailedTerminal`
+  без retry. Источник: `daemon_retry_decision`, `daemon_tests`.
+- Журнал: `event=restart trigger=toggle`, `event=retry attempt=1 reason=...`,
+  `event=error ... reason=...` (reason санитизирован `log_sanitize_reason`,
+  ≤200 ASCII, секреты/URL → `[redacted]`); `perf stage=transport
+  warm_hit=true|false`, `attempt=N`, `attempt_ms`; `ConnectTimeout` логируется.
+  Источник: `src/main.blood`, живой null-sink 29.12 12:50
+  (`event=restart`, `transport warm_hit=false attempt=1`, `event=ready`).
+- `ConnectTimeout` — `event=error` один раз; ошибки `feed/eof` обрабатываются
+  (ранее терялись). Источник: `src/main.blood`.

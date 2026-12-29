@@ -113,6 +113,9 @@ pub struct LiveTranscriber {
     /// Последнее неопознанное сообщение сервера (ни setupComplete, ни
     /// serverContent — например {"error":...}). Копия для диагностики.
     priv unknown: str,
+    /// Reason последнего close-кадра сервера (для журнала, санитизируется
+    /// при выводе); очищается на старте/рестарте попытки.
+    priv close_reason: str,
 }
 
 pub fn LiveTranscriber.new(key: str, mode: str) -> LiveTranscriber {
@@ -131,6 +134,7 @@ pub fn LiveTranscriber.new(key: str, mode: str) -> LiveTranscriber {
         pending: Vec.new<LiveEvent>(),
         doc: "",
         unknown: "",
+        close_reason: "",
     }
 }
 
@@ -144,6 +148,9 @@ pub fn LiveTranscriber.text(t: LiveTranscriber) -> str { t.doc.clone() }
 /// Последнее неопознанное сообщение сервера (ни setupComplete, ни
 /// serverContent — например {"error":...}); "" если таких не было.
 pub fn LiveTranscriber.last_unknown(t: LiveTranscriber) -> str { t.unknown.clone() }
+
+/// Reason последнего close-кадра сервера ("" — не было/без reason).
+pub fn LiveTranscriber.close_reason(t: LiveTranscriber) -> str { t.close_reason.clone() }
 
 /// Фаза WsClient под LiveTranscriber (диагностика smoke).
 pub fn LiveTranscriber.ws_phase_name(t: LiveTranscriber) -> str {
@@ -255,6 +262,23 @@ priv fn live_drain(mut t: LiveTranscriber) needs { std.sys.Random } fails { Live
     }
 }
 
+/// Собрать новый WsClient/upgrade (nonce из Random; без мутации t).
+priv fn live_build_client(t: LiveTranscriber) -> Option<http.WsClient> needs { std.sys.Random } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(16)? } catch {
+        std.os.Errno { .. } => return Option.None,
+    }
+    if raw.len() != 16 { return Option.None }
+    let nonce: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { nonce[i] = raw[i] }
+    let headers: [(str, str)] = [(API_KEY_HEADER, t.key.clone())]
+    let client: Option<http.WsClient> = try {
+        Option.Some(http.WsClient.connect(WS_HOST, WS_TARGET, nonce, headers, Option.None, http.WsClientConfig {})?)
+    } catch {
+        http.WsError.BadUrl { .. } | http.WsError.BadHeader { .. } | http.WsError.BadUpgrade { .. } | http.WsError.BadAcceptKey | http.WsError.HeaderTooLarge | http.WsError.MaskedServerFrame | http.WsError.FragmentedControl | http.WsError.ControlTooLarge | http.WsError.UnexpectedContinuation | http.WsError.InterleavedDataFrame | http.WsError.InvalidUtf8 | http.WsError.TooLarge | http.WsError.MalformedFrame | http.WsError.InvalidState => Option.None,
+    }
+    return client
+}
+
 /// Запустить сессию: построить upgrade-запрос (WsClient.connect — чистый, без
 /// сети; docs/wire-contract.md §6.1). Демон сам запишет tx в транспорт.
 /// Nonce — std.sys.Random (Live: getentropy; в тестах — Fixed).
@@ -270,22 +294,38 @@ pub fn LiveTranscriber.start(mut t: LiveTranscriber) needs { std.sys.Random } fa
     t.pending = Vec.new<LiveEvent>()
     t.doc = ""
     t.unknown = ""
+    t.close_reason = ""
     std.text.clear(mut t.json)
     std.bytes.Bytes.clear(mut t.scratch)
-    let raw: Vec<u8> = try { std.sys.Random.bytes(16)? } catch {
-        std.os.Errno { .. } => fail LiveError.Transport,
+    let client_opt: Option<http.WsClient> = live_build_client(t)
+    match client_opt {
+        .Some(client) => { t.client = client },
+        .None => fail LiveError.Transport,
     }
-    if raw.len() != 16 { fail LiveError.Transport }
-    let nonce: [u8; 16] = [0u8; 16]
-    for i in 0u64..16u64 { nonce[i] = raw[i] }
-    let headers: [(str, str)] = [(API_KEY_HEADER, t.key.clone())]
-    let client: http.WsClient = try {
-        http.WsClient.connect(WS_HOST, WS_TARGET, nonce, headers, Option.None, http.WsClientConfig {})?
-    } catch {
-        _ => fail LiveError.Transport,
-    }
+    t.phase = .Connecting
+}
+
+/// Перезапустить попытку подключения (вариант C / авто-retry): новый
+/// nonce+upgrade, протокольные поля сброшены, очередь пре-ролла и `dropped`
+/// сохранены. Вызывается только при daemon-state CONNECTING (Ready не
+/// доставлен); при отказе сборки клиента t не мутируется.
+pub fn LiveTranscriber.restart(mut t: LiveTranscriber) -> Option<LiveError> needs { std.sys.Random } {
+    if t.key.len() == 0 { return Option.Some(LiveError.NoKey) }
+    let client_opt: Option<http.WsClient> = live_build_client(t)
+    let .Some(client) = client_opt else { return Option.Some(LiveError.Transport) }
     t.client = client
     t.phase = .Connecting
+    t.sent_pcm_bytes = 0
+    t.finish_deadline_ns = 0
+    t.finish_pending = false
+    t.finalized = false
+    t.pending = Vec.new<LiveEvent>()
+    t.doc = ""
+    t.unknown = ""
+    t.close_reason = ""
+    std.text.clear(mut t.json)
+    std.bytes.Bytes.clear(mut t.scratch)
+    Option.None
 }
 
 /// Не-речь: текст без единой буквы/цифры (только эмодзи, знаки препинания,
@@ -467,7 +507,10 @@ priv fn live_handle_closed(mut t: LiveTranscriber, closed: http.WsClosed) {
     t.phase = .Done
     match closed {
         .Clean(close) => match close {
-            .Status { code } => t.pending.push(LiveEvent.Error(LiveError.Closed { code })),
+            .Status { code, reason } => {
+                t.close_reason = reason.clone()
+                t.pending.push(LiveEvent.Error(LiveError.Closed { code }))
+            },
             .NoStatus => t.pending.push(LiveEvent.Error(LiveError.Closed { code: 1005 })),
         },
         .Abnormal => t.pending.push(LiveEvent.Error(LiveError.Disconnected)),

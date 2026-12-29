@@ -2,6 +2,23 @@
 
 append-only; новые записи сверху. Дата, источник (`файл:строка`/journal/живой тест).
 
+## 2026-12-29 — первый запуск WS 1007 / повторное нажатие не подключает
+- Симптом: первый запуск падает с `WebSocket закрыт кодом 1007`; повторное
+  нажатие показывает CONNECTING и возвращается в IDLE / висит ~12 с.
+- Корень: (1) `_eerr`/`_ferr` из `LiveTranscriber.feed/eof` терялись в
+  `daemon_session`, ошибка не доходила до `daemon_handle`; (2) после сессии
+  `daemon_warm_maintain` блокировал главный цикл на DNS/TCP/TLS (~200–300 мс),
+  нажатия копились в backlog; (3) `Connecting + Toggle` означал отмену —
+  повторный хоткей молча отменял подключение; (4) не было авто-retry на
+  transient close 1007 и не логировались `ConnectTimeout`/reason close-кадра.
+- Фикс: `Connecting + Toggle → Connecting` (restart_gen, свежий сокет,
+  `LiveTranscriber.restart` с сохранением `ChunkQueue`); retry×1 для
+  1007/1011/1015/Disconnected/Transport; отложенный warm 300 мс и
+  `warm_hit`; `FailedTerminal` для отказа restart; санитайзер reason;
+  обработка `feed/eof` ошибок. Источник: `src/main.blood`, `src/daemon.blood`,
+  `src/live.blood`, `src/*_tests.blood`, journal 29.12 11:56, живой null-sink
+  прогон 12:50 (`event=restart`, `attempt=1`, `warm_hit=false`, `event=ready`).
+
 ## 2026-12-27 — стоп диктовки возвращает в окно старта
 - Симптом: CTRL+SPACE в окне A, переключение в B, CTRL+SPACE в B — фокус и
   вставка возвращаются в A.

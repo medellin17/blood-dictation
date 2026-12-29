@@ -344,6 +344,53 @@ test "EOF surfaces Disconnected and a close frame surfaces its code" {
     }
 }
 
+test "restart after close 1007 (Done) preserves pre-roll and builds new upgrade" {
+    provide { std.sys.Random.Fixed } {
+        let t = LiveTranscriber.new("k", "SMART")
+        test_open_setup(mut t)?
+        // пре-ролл до Ready
+        let ch: Vec<u8> = chunk_filled(7u8)
+        t.push_pcm(ch)?
+        assert t.queued() == 1u64
+        // close 1007 с reason
+        let f: Vec<u8> = Vec.with_capacity(20)
+        let reason: [u8] = "bad payload"
+        f.push(0x88u8)
+        f.push((2u64 + reason.len()).to_u8())
+        f.push(((1007u16 >> 8) & 0xffu16).to_u8())
+        f.push(1007u16.to_u8())
+        f.push_bytes(reason)
+        t.feed(f)?
+        match t.poll_event(0) {
+            .Some(LiveEvent.Error(LiveError.Closed { code })) => assert code == 1007,
+            _ => assert false,
+        }
+        assert t.current_phase() is .Done
+        assert t.close_reason() == "bad payload"
+        let _old_upgrade: [u8] = t.tx_view()
+        let rerr: Option<LiveError> = t.restart()
+        assert rerr is .None
+        assert t.current_phase() is .Connecting
+        assert t.queued() == 1u64
+        assert t.dropped() == 0u64
+        assert t.close_reason() == ""
+        assert t.tx_view().len() > 0u64
+        assert t.poll_event(0) is .None
+    }
+}
+
+test "restart failure with empty key returns NoKey and keeps queue" {
+    provide { std.sys.Random.Fixed } {
+        let t = LiveTranscriber.new("", "SMART")
+        let rerr: Option<LiveError> = t.restart()
+        match rerr {
+            .Some(LiveError.NoKey) => (),
+            _ => assert false,
+        }
+        assert t.current_phase() is .Idle
+    }
+}
+
 test "finalize timeout fires past the deadline and is idempotent before it" {
     provide { std.sys.Random.Fixed } {
         let t = LiveTranscriber.new("k", "SMART")

@@ -25,8 +25,10 @@ CTRL+SPACE → --toggle → Unix-сокет → Daemon.handle(.Toggle)
   │   $XDG_RUNTIME_DIR/blood-dictation-osd.sock; fallback — python3
   │   deploy/blood-overlay.py с ленивым attach по tick)
   └─ LiveTranscriber.start (сборка upgrade-запроса)
-→ daemon: тёплый транспорт (TCP+TLS установлен в IDLE, probe 0.2 мс) →
-  upgrade →
+→ daemon: тёплый транспорт (TCP+TLS установлен в IDLE, probe 0.2 мс;
+  после сессии прогрев отложен на 300 мс) → upgrade →
+  (Toggle в CONNECTING перезапускает попытку на свежем сокете, сохраняя
+  пре-ролл; transient-ошибка CONNECTING → 1 авто-retry на свежем сокете) →
   poll-цикл: ALSA fd + toggle-сокет + сигналы; WS-probe; TX; таймеры;
   после каждого PCM-куска — UiBridge.level(RMS 0..255)
 → Ready (setupComplete) → Recording → activityStart → pre-roll → PCM 3200 B
@@ -99,12 +101,23 @@ CTRL+SPACE → --toggle → Unix-сокет → Daemon.handle(.Toggle)
 ## Известные ограничения и точки пересмотра
 
 - Тёплый транспорт: в IDLE демон держит TCP+TLS-соединение к Gemini; после
-  сессии переустанавливает и раз в 45 с пересоздаёт (чтобы простаивающий
-  бэкенд не отдал 1011 на первом апгрейде), на toggle — probe 0.2 мс. На toggle `transport warm=true dt_ms=0` —
-  TLS-рукопожатие (~240 мс) убрано с пути `hotkey → Ready` (остаётся
-  `Ready` ~310–410 мс — сеть/сервер). При мёртвом/отсутствующем тёплом
-  сокете — fallback на блокирующий `daemon_establish` (неблокирующий
-  handshake в poll-цикле — остаток P2 в docs/perf-plan.md).
+  сессии переустанавливает с задержкой 300 мс (быстрый повторный toggle
+  не ждёт блокирующего handshake в главном цикле) и раз в 45 с пересоздаёт;
+  на toggle — probe 0.2 мс, лог `transport warm_hit=true|false`. На warm-hit
+  `dt_ms=0` — TLS-рукопожатие убрано с пути `hotkey → Ready` (остаётся
+  `Ready` ~310–410 мс — сеть/сервер); первый toggle сразу после сессии идёт
+  холодным путём (~550–650 мс). При мёртвом/отсутствующем тёплом сокете —
+  fallback на блокирующий `daemon_establish` (неблокирующий handshake в
+  poll-цикле — остаток P2 в docs/perf-plan.md).
+- CONNECTING: повторный CTRL+SPACE (Toggle) перезапускает попытку на свежем
+  сокете (микрофон/target/OSD и пре-ролл сохраняются), отмена — только ✕ OSD /
+  `--cancel`. Transient-ошибки CONNECTING (`Closed` 1007/1011/1015,
+  `Disconnected`, `Transport`) дают один авто-retry на свежем сокете
+  (`MAX_CONNECT_RETRIES = 1`); отказ `LiveTranscriber.restart` терминален.
+  Ошибки `feed`/`eof` больше не теряются; close reason санитизируется
+  (`log_sanitize_reason`) и пишется в журнал. Блокирующий `daemon_establish`
+  при restart/retry — принятое ограничение (cancel/SIGTERM обрабатываются
+  после установления).
 - `SMART` — режим по умолчанию (SPEC): возможны переписывание текста и
   ассистентские вставки на шум; смягчено фильтрами, радикально — переход на
   `VERBATIM` по решению пользователя.

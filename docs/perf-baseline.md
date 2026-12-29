@@ -216,3 +216,14 @@ null-sink выгружен, `blood-overlay.py`/`foot` завершены. Все
   полный `OverlayWindow` давал +16.4 МБ (полноэкранный буфер ~14.7 МБ), поэтому
   поверхность уменьшена до размера карточки. Для сравнения: старый
   Python/GTK4-оверлей — отдельный процесс с пиком cgroup ~48.7 МБ на сессию.
+
+## 7. Стабильность CONNECTING (2026-12-29)
+
+- После сессии warm-прогрев отложен на 300 мс: первый toggle сразу после
+  сессии идёт холодным путём (~304 мс TLS + Ready, живой замер 12:50:
+  `warm_hit=false attempt=1`, `ready total_ms=823` при ручном restart),
+  после паузы >300 мс — `warm_hit=true`, `dt_ms=0`.
+- Живой null-sink 12:50: повторный toggle в CONNECTING → `event=restart`,
+  новая попытка `attempt=1`, `event=ready`, `mic_chunks=11`, `dropped=0`.
+- Логи для замеров: `perf stage=transport warm_hit=... attempt=...`,
+  `establish ... attempt_ms=...`, `ready ... attempt=N`.

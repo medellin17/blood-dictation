@@ -40,6 +40,21 @@ test "pcm_level_rms: silence is 0, loud signal saturates" {
     assert pcm_level_rms(neg) == lv
 }
 
+test "log_sanitize_reason keeps plain text and redacts secrets/urls/control" {
+    let key: str = "super-secret-key-42"
+    assert log_sanitize_reason("invalid json", key) == "invalid json"
+    assert log_sanitize_reason("bye key=SECRET https://x?key=Y\n", key) == "[redacted]"
+    assert log_sanitize_reason("echo super-secret-key-42", key) == "[redacted]"
+    assert log_sanitize_reason("x-goog-api-key: abc", key) == "[redacted]"
+    // не-печатные байты (включая битый UTF-8) заменяются пробелом
+    let raw: str = "ok\n\x7f"
+    let clean: str = log_sanitize_reason(raw, key)
+    assert clean == "ok"
+    // лимит длины ≤200 ASCII-байт
+    let long: str = "a".repeat(500)
+    assert log_sanitize_reason(long, key).len() == 200u64
+}
+
 test "overlay_script_path resolves deploy script next to binary" {
     assert overlay_script_path("/opt/blood/blood_dictation") == "/opt/blood/deploy/blood-overlay.py"
     assert overlay_script_path("blood_dictation") == "./deploy/blood-overlay.py"

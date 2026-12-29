@@ -16,15 +16,33 @@ test "idle: toggle goes connecting, anything else stays idle" {
     assert daemon_next(.Idle, .KeepaliveTimer) is .Idle
 }
 
-test "connecting: ready records, toggle/error/timeout idle, pcm stays" {
+test "connecting: ready records, toggle restarts, cancel/error/timeout idle, pcm stays" {
     assert daemon_next(.Connecting, .Ready) is .Recording
-    assert daemon_next(.Connecting, .Toggle) is .Idle
+    // Вариант C: Toggle в CONNECTING перезапускает попытку.
+    assert daemon_next(.Connecting, .Toggle) is .Connecting
+    assert daemon_next(.Connecting, .RetryableFailure(.Transport)) is .Connecting
+    assert daemon_next(.Connecting, .FailedTerminal(.Transport)) is .Idle
     assert daemon_next(.Connecting, .Cancel) is .Idle
     assert daemon_next(.Connecting, .Failed(.Disconnected)) is .Idle
     assert daemon_next(.Connecting, .ConnectTimeout) is .Idle
     // пре-ролл: pcm-кадр не меняет состояние
     assert daemon_next(.Connecting, .PcmChunk) is .Connecting
     assert daemon_next(.Connecting, .KeepaliveTimer) is .Connecting
+}
+
+test "retry decision: allowlist transient errors only with retries left" {
+    assert daemon_retry_decision(.Closed { code: 1007 }, 1) is .Retry
+    assert daemon_retry_decision(.Closed { code: 1011 }, 1) is .Retry
+    assert daemon_retry_decision(.Closed { code: 1015 }, 1) is .Retry
+    assert daemon_retry_decision(.Disconnected, 1) is .Retry
+    assert daemon_retry_decision(.Transport, 1) is .Retry
+    assert daemon_retry_decision(.Closed { code: 1008 }, 1) is .Fail
+    assert daemon_retry_decision(.Closed { code: 1000 }, 1) is .Fail
+    assert daemon_retry_decision(.Closed { code: 1005 }, 1) is .Fail
+    assert daemon_retry_decision(.MalformedServer, 1) is .Fail
+    assert daemon_retry_decision(.ConnectTimeout, 1) is .Fail
+    assert daemon_retry_decision(.NoDevice, 1) is .Fail
+    assert daemon_retry_decision(.Closed { code: 1007 }, 0) is .Fail
 }
 
 test "recording: toggle and limit finalize, error idles, data stays" {
@@ -992,4 +1010,59 @@ test "UiBridge.Foot: error dwells ≥2s then cleanup+unlink" {
         peer_close(peer)
         assert peer_socket_gone(sock)
     }
+}
+
+test "handle: toggle in CONNECTING restarts without UI changes; retry once then terminal" {
+    let ust = std.sync.Shared.new_mutex<UiFakeState>(UiFakeState {})
+    let uh = ust.share()
+    let fst = std.sync.Shared.new_mutex<FocusFakeState>(FocusFakeState {})
+    let fh = fst.share()
+    let pst = std.sync.Shared.new_mutex<PcmFakeState>(PcmFakeState {})
+    let ph = pst.share()
+    let sst = std.sync.Shared.new_mutex<SinkFakeState>(SinkFakeState {})
+    let sh = sst.share()
+    defer std.sync.Shared.release_mutex<UiFakeState>(move ust)
+    defer std.sync.Shared.release_mutex<FocusFakeState>(move fst)
+    defer std.sync.Shared.release_mutex<PcmFakeState>(move pst)
+    defer std.sync.Shared.release_mutex<SinkFakeState>(move sst)
+    std.sync.Shared.with_mutex<FocusFakeState, ()>(fst, |mut s: FocusFakeState| { s.addr = "0x1234" })
+    provide {
+        UiFixture(move uh),
+        FocusFixture(move fh),
+        SinkFixture(move sh),
+        PcmFixture(move ph),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Fixed,
+    } {
+        let d = daemon_new("test-key", "SMART", SESSION_PCM_BYTES)
+        daemon_handle(mut d, .Toggle)
+        assert daemon_state(d) is .Connecting
+        assert daemon_retries_left(d) == 1u64
+        let gen0: u64 = daemon_restart_gen(d)
+        // Вариант C: Toggle в CONNECTING — restart, не Idle.
+        daemon_handle(mut d, .Toggle)
+        assert daemon_state(d) is .Connecting
+        assert daemon_restart_gen(d) == gen0 + 1u64
+        // Авто-retry: первый transient в CONNECTING остаётся Connecting.
+        daemon_handle(mut d, .Failed(.Closed { code: 1007 }))
+        assert daemon_state(d) is .Connecting
+        assert daemon_restart_gen(d) == gen0 + 2u64
+        assert daemon_retries_left(d) == 0u64
+        // Второй transient — терминально Idle.
+        daemon_handle(mut d, .Failed(.Closed { code: 1007 }))
+        assert daemon_state(d) is .Idle
+        // Новая сессия из Idle сбрасывает retries_left; FailedTerminal не ретраится.
+        daemon_handle(mut d, .Toggle)
+        assert daemon_state(d) is .Connecting
+        assert daemon_retries_left(d) == 1u64
+        daemon_handle(mut d, .FailedTerminal(.Transport))
+        assert daemon_state(d) is .Idle
+        assert daemon_retries_left(d) == 1u64
+    }
+    let spawns: u64 = std.sync.Shared.with_mutex<UiFakeState, u64>(ust, |mut s: UiFakeState| -> u64 { s.spawn_calls })
+    let errors: u64 = std.sync.Shared.with_mutex<UiFakeState, u64>(ust, |mut s: UiFakeState| -> u64 { s.error_count })
+    let closes: u64 = std.sync.Shared.with_mutex<UiFakeState, u64>(ust, |mut s: UiFakeState| -> u64 { s.close_count })
+    assert spawns == 2u64
+    assert errors == 2u64
+    assert closes == 0u64
 }
