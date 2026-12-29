@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-29 — реплей записанного PCM при 1011 high demand
+
+- Причина частых `1011` подтверждена из `reason=`: `This model is currently
+  experiencing high demand...` (429/перегрузка `gemini-transcribe-live-1`).
+- Демон локально буферизует PCM сессии (до 200 с / 6.4 МиБ) и при transient
+  `1011` в `RECORDING`/`FINALIZING` один раз отправляет записанное аудио
+  в свежую Live-сессию (`event=replay`, пайсинг 2.5×), затем вставляет
+  финальный текст в исходное окно — повторять фразу не нужно.
+- `blood check` ok, `blood lint` 7 advice, `blood test` 68/68, сборка ok;
+  сервис перезапущен. Источник: `docs/plan-pcm-replay.md`, `src/main.blood`,
+  `src/daemon.blood`, `src/main_tests.blood`, `src/daemon_tests.blood`.
+
 ## 2026-12-29 — страховка текста при обрыве WS на финализации
 
 - При закрытии WS сервером (например, `1011` до `turnComplete`) в

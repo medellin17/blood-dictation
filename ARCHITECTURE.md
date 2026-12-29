@@ -36,6 +36,8 @@ CTRL+SPACE → --toggle → Unix-сокет → Daemon.handle(.Toggle)
   activityEnd, мик. закрыт, OSD закрыт сразу)
 → Final (или обрыв WS до turnComplete → последний inputTranscription)
   → Sink.deliver (wl-copy → проверка → focus → wtype Ctrl+V) → Idle
+  └─ transient 1011 + записанный PCM → Replay: свежая Live-сессия,
+     реплей сохранённых кусков → activityEnd → Final → Sink.deliver
 ```
 
 ## Компоненты и границы (seam'ы)
@@ -96,9 +98,12 @@ CTRL+SPACE → --toggle → Unix-сокет → Daemon.handle(.Toggle)
   Целевое окно фиксируется на старте и перезахватывается на toggle-стопе в
   `RECORDING` (`FocusGuard.capture_target`): переключение в другое окно во
   время диктовки вставляет текст в окно, где нажат стоп, а не в окно старта.
-  Если сервер закрыл WS в `FINALIZING` до `turnComplete` (например, `1011`),
-  вставляется последний `inputTranscription` (`LiveTranscriber.text`), как при
-  `FinalizeTimeout`; без текста — error-путь без вставки.
+  Если сервер закрыл WS в `RECORDING`/`FINALIZING` до `turnComplete` (например,
+  `1011 high demand`), записанный во время сессии PCM (bounded 200 с, 6.4 МиБ
+  в `daemon_session`) отправляется в свежую Live-сессию реплеем (2.5×,
+  один раз на сессию, `DaemonEvent.Replay`), и финал вставляется в то же окно;
+  при отказе реплея или без PCM — последний `inputTranscription` как при
+  `FinalizeTimeout`, иначе error-путь без вставки.
 - **Ошибка после stop видна в OSD:** `UiBridge.close()` на stop закрывает OSD
   и помечает состояние `dead`; при ошибке финализации `UiBridge.error()`
   переоткрывает резидентный OSD (`ui_open_session`), показывает кадр `'E'`

@@ -55,6 +55,19 @@ test "log_sanitize_reason keeps plain text and redacts secrets/urls/control" {
     assert log_sanitize_reason(long, key).len() == 200u64
 }
 
+test "is_replayable_close: 1011 and high demand only" {
+    let key: str = "super-secret-key-42"
+    let demand: str = "This model is currently experiencing high demand. Please try again later."
+    assert is_replayable_close(.Closed { code: 1011 }, "")
+    assert is_replayable_close(.Closed { code: 1011 }, demand)
+    assert is_replayable_close(.Closed { code: 1008 }, demand)
+    assert !is_replayable_close(.Closed { code: 1007 }, "invalid json")
+    assert !is_replayable_close(.Closed { code: 1008 }, "key=${key}")
+    assert !is_replayable_close(.MalformedServer, demand)
+    assert !is_replayable_close(.Disconnected, demand)
+    assert !is_replayable_close(.Transport, "")
+}
+
 test "overlay_script_path resolves deploy script next to binary" {
     assert overlay_script_path("/opt/blood/blood_dictation") == "/opt/blood/deploy/blood-overlay.py"
     assert overlay_script_path("blood_dictation") == "./deploy/blood-overlay.py"

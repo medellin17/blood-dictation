@@ -74,6 +74,11 @@ test "finalizing: second toggle stays, final/timeout/error idle" {
     assert daemon_next(.Finalizing, .Failed(.DeliverError)) is .Idle
     // Ready в FINALIZING не возвращает в RECORDING
     assert daemon_next(.Finalizing, .Ready) is .Finalizing
+    // Реплей записанного PCM после transient-обрыва → новая попытка.
+    assert daemon_next(.Recording, .Replay) is .Connecting
+    assert daemon_next(.Finalizing, .Replay) is .Connecting
+    assert daemon_next(.Connecting, .Replay) is .Connecting
+    assert daemon_next(.Idle, .Replay) is .Idle
 }
 
 test "error mappers: live and mic errors map to daemon errors" {
@@ -631,6 +636,54 @@ test "handle: WS close in FINALIZING without transcript — error, no paste" {
     let last_err: str = std.sync.Shared.with_mutex<UiFakeState, str>(ust, |mut s: UiFakeState| -> str { s.last_error.clone() })
     assert delivers == 0
     assert last_err == "WebSocket закрыт кодом 1011"
+}
+
+test "handle: replay in FINALIZING reconnects, keeps target and closes mic/OSD" {
+    let ust = std.sync.Shared.new_mutex<UiFakeState>(UiFakeState {})
+    let uh = ust.share()
+    let fst = std.sync.Shared.new_mutex<FocusFakeState>(FocusFakeState {})
+    let fh = fst.share()
+    let pst = std.sync.Shared.new_mutex<PcmFakeState>(PcmFakeState {})
+    let ph = pst.share()
+    let sst = std.sync.Shared.new_mutex<SinkFakeState>(SinkFakeState {})
+    let sh = sst.share()
+    defer std.sync.Shared.release_mutex<UiFakeState>(move ust)
+    defer std.sync.Shared.release_mutex<FocusFakeState>(move fst)
+    defer std.sync.Shared.release_mutex<PcmFakeState>(move pst)
+    defer std.sync.Shared.release_mutex<SinkFakeState>(move sst)
+    provide {
+        UiFixture(move uh),
+        FocusFixture(move fh),
+        SinkFixture(move sh),
+        PcmFixture(move ph),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Fixed,
+    } {
+        std.sync.Shared.with_mutex<FocusFakeState, ()>(fst, |mut s: FocusFakeState| { s.addr = "0xabcd" })
+        let d = daemon_new("k", "SMART", SESSION_PCM_BYTES)
+        daemon_handle(mut d, .Toggle)
+        test_ready_live(mut d)
+        daemon_handle(mut d, .Ready)
+        daemon_handle(mut d, .Toggle)
+        assert daemon_state(d) is .Finalizing
+        daemon_handle(mut d, .Replay)
+        assert daemon_state(d) is .Connecting
+        assert daemon_phase(d) is .Connecting
+        assert daemon_retries_left(d) == MAX_CONNECT_RETRIES
+        match daemon_target(d) {
+            .Some(a) => assert a == "0xabcd",
+            .None => assert false,
+        }
+    }
+    let mic_closes: u64 = std.sync.Shared.with_mutex<PcmFakeState, u64>(pst, |mut s: PcmFakeState| -> u64 { s.close_calls })
+    let ui_closes: u64 = std.sync.Shared.with_mutex<UiFakeState, u64>(ust, |mut s: UiFakeState| -> u64 { s.close_count })
+    let errors: u64 = std.sync.Shared.with_mutex<UiFakeState, u64>(ust, |mut s: UiFakeState| -> u64 { s.error_count })
+    let delivers: u64 = std.sync.Shared.with_mutex<SinkFakeState, u64>(sst, |mut s: SinkFakeState| -> u64 { s.deliver_calls })
+    // MicSource.close идемпотентен: stop закрыл ALSA, replay повторно не трогает.
+    assert mic_closes == 1
+    assert ui_closes == 2
+    assert errors == 0
+    assert delivers == 0
 }
 
 test "handle: stop toggle re-captures target — paste goes to current window" {

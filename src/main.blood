@@ -40,8 +40,41 @@ priv enum SessionEnd {
 @derive(std.Eq, std.Show, Copy)
 priv enum AttemptEnd {
     Restart,
+    /// Transient 1011 с записанным PCM: повторить аудио в свежей сессии.
+    Replay,
     Idle,
     Signaled,
+}
+
+/// Лимит локального буфера PCM для реплея: 200 с при 32 кБ/с (~6.4 МиБ).
+priv const REPLAY_MAX_BYTES: u64 = 6_400_000u64
+/// Шаг отдачи записанного PCM: 40 мс на 100 мс аудио (2.5× real time).
+priv const REPLAY_STEP_NS: u64 = 40_000_000u64
+
+/// Источник PCM для одной попытки: живой ALSA или буфер реплея.
+@derive(std.Eq, std.Show, Copy)
+priv enum PcmSource {
+    Mic,
+    Replay { offset: u64, next_ns: u64 },
+}
+
+/// Transient-закрытие сервера, при котором записанный PCM можно отправить
+/// в новую Live-сессию (1011 = 429/5xx; high demand — текст reason).
+priv fn is_replayable_close(err: DaemonError, reason: str) -> bool {
+    match err {
+        .Closed { code } => code == 1011u16 || std.text.contains(std.text.lower(reason), "high demand"),
+        _ => false,
+    }
+}
+
+/// При 1011 и непустом буфере закрыть микрофон без error-dwell и без
+/// `.Failed`: вызывающий вернёт `AttemptEnd.Replay` и поднимет свежую сессию.
+priv fn daemon_replay_on_close(mut d: Daemon, err: DaemonError, reason: str, capture_len: u64, replayed: bool) -> bool
+    needs { PcmDevice } {
+    if replayed || capture_len == 0u64 { return false }
+    if !is_replayable_close(err, reason) { return false }
+    let _cl: bool = daemon_close_mic(mut d)
+    true
 }
 
 /// Санитизировать reason close-кадра для журнала: только печатный ASCII,
@@ -530,7 +563,9 @@ priv fn daemon_fail_terminal(mut d: Daemon, err: DaemonError)
 priv fn daemon_session(mut d: Daemon, listen_raw: i32, watch: std.sys.SignalWatcher, t_toggle: u64, key: str, move warm: Option<http.Socket>) -> SessionEnd
     needs { std.sys.Host, UiBridge, FocusGuard, Sink, PcmDevice } fails { std.sys.IoError } {
     let t_s0: u64 = std.sys.Clock.now()
-    let signaled: bool = daemon_session_attempts(mut d, listen_raw, watch, t_toggle, key, move warm, 0u64, t_s0)?
+    let capture: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CHUNK_BYTES * 20u64)
+    let source: PcmSource = .Mic
+    let signaled: bool = daemon_session_attempts(mut d, listen_raw, watch, t_toggle, key, move warm, 0u64, t_s0, mut capture, mut source, false)?
     // Cleanup сессии (один раз после терминального исхода).
     let _mc: bool = daemon_close_mic(mut d)
     UiBridge.close()
@@ -539,7 +574,8 @@ priv fn daemon_session(mut d: Daemon, listen_raw: i32, watch: std.sys.SignalWatc
 }
 
 /// Один шаг внешнего цикла попыток (рекурсия вместо reassign линейного warm).
-priv fn daemon_session_attempts(mut d: Daemon, listen_raw: i32, watch: std.sys.SignalWatcher, t_toggle: u64, key: str, move warm_left: Option<http.Socket>, attempt_no: u64, t_s0: u64) -> bool
+/// `capture` — записанный PCM для одного реплея; `source` — живой mic или реплей.
+priv fn daemon_session_attempts(mut d: Daemon, listen_raw: i32, watch: std.sys.SignalWatcher, t_toggle: u64, key: str, move warm_left: Option<http.Socket>, attempt_no: u64, t_s0: u64, mut capture: std.bytes.Bytes, mut source: PcmSource, replayed: bool) -> bool
     needs { std.sys.Host, UiBridge, FocusGuard, Sink, PcmDevice } fails { std.sys.IoError } {
     if attempt_no > 0u64 {
         // Перезапуск Live-сессии: daemon-state остаётся CONNECTING,
@@ -550,6 +586,8 @@ priv fn daemon_session_attempts(mut d: Daemon, listen_raw: i32, watch: std.sys.S
             daemon_fail_terminal(mut d, .Transport)
             return false
         }
+        // При рестарте реплея отдаём буфер с начала, а не с текущего курсора.
+        if source is .Replay { source = .Replay { offset: 0u64, next_ns: 0u64 } }
     }
     let t_attempt: u64 = std.sys.Clock.now()
     let warm_hit: bool = false
@@ -558,9 +596,15 @@ priv fn daemon_session_attempts(mut d: Daemon, listen_raw: i32, watch: std.sys.S
     match move sock_opt {
         .Some(sock) => {
             daemon_log("perf stage=transport warm_hit=${warm_hit} dt_ms=${(t_acq - t_attempt) / 1_000_000} attempt=${attempt_no}")
-            let end: AttemptEnd = daemon_session_attempt(mut d, listen_raw, watch, t_toggle, key, move sock, attempt_no, t_s0, t_attempt)?
+            let end: AttemptEnd = daemon_session_attempt(mut d, listen_raw, watch, t_toggle, key, move sock, attempt_no, t_s0, t_attempt, mut capture, mut source, replayed)?
             match end {
-                .Restart => daemon_session_attempts(mut d, listen_raw, watch, t_toggle, key, Option.None, attempt_no + 1u64, t_s0)?,
+                .Restart => daemon_session_attempts(mut d, listen_raw, watch, t_toggle, key, Option.None, attempt_no + 1u64, t_s0, mut capture, mut source, replayed)?,
+                .Replay => {
+                    daemon_handle(mut d, .Replay)
+                    daemon_log("event=replay trigger=1011 captured=${capture.len()}")
+                    source = .Replay { offset: 0u64, next_ns: 0u64 }
+                    daemon_session_attempts(mut d, listen_raw, watch, t_toggle, key, Option.None, 0u64, t_s0, mut capture, mut source, true)?
+                },
                 .Idle => false,
                 .Signaled => true,
             }
@@ -569,7 +613,7 @@ priv fn daemon_session_attempts(mut d: Daemon, listen_raw: i32, watch: std.sys.S
             let retry: bool = daemon_handle_connect_failure(mut d, .Transport, key)
             daemon_log("perf stage=transport warm_hit=false dt_ms=${(t_acq - t_attempt) / 1_000_000} attempt=${attempt_no}")
             if retry {
-                daemon_session_attempts(mut d, listen_raw, watch, t_toggle, key, Option.None, attempt_no + 1u64, t_s0)?
+                daemon_session_attempts(mut d, listen_raw, watch, t_toggle, key, Option.None, attempt_no + 1u64, t_s0, mut capture, mut source, replayed)?
             } else {
                 false
             }
@@ -578,8 +622,9 @@ priv fn daemon_session_attempts(mut d: Daemon, listen_raw: i32, watch: std.sys.S
 }
 
 /// Одна попытка: пишет upgrade, владеет сокетом (defer close) и своим
-/// poller'ом; возвращает Restart до probe/TX при смене restart_gen.
-priv fn daemon_session_attempt(mut d: Daemon, listen_raw: i32, watch: std.sys.SignalWatcher, t_toggle: u64, key: str, move sock: http.Socket, attempt_no: u64, t_s0: u64, t_attempt: u64) -> AttemptEnd
+/// poller'ом; возвращает Restart до probe/TX при смене restart_gen,
+/// Replay — при transient-обрыве с записанным PCM.
+priv fn daemon_session_attempt(mut d: Daemon, listen_raw: i32, watch: std.sys.SignalWatcher, t_toggle: u64, key: str, move sock: http.Socket, attempt_no: u64, t_s0: u64, t_attempt: u64, mut capture: std.bytes.Bytes, mut source: PcmSource, replayed: bool) -> AttemptEnd
     needs { std.sys.Host, UiBridge, FocusGuard, Sink, PcmDevice } fails { std.sys.IoError } {
     defer http.Socket.close(move sock)
     let t_est: u64 = std.sys.Clock.now()
@@ -613,7 +658,7 @@ priv fn daemon_session_attempt(mut d: Daemon, listen_raw: i32, watch: std.sys.Si
         std.sys.Poll.register_fd(mut poller, sb, std.sys.Token { raw: 2u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
     }
     let alsa_fd: i32 = -1
-    if MicSource.is_open(d.mic) {
+    if source is .Mic && MicSource.is_open(d.mic) {
         let mfd: i32 = try { MicSource.poll_fd(d.mic)? } catch {
             MicError.NoDevice | MicError.PcmError | MicError.Underrun => -1,
         }
@@ -680,6 +725,10 @@ priv fn daemon_session_attempt(mut d: Daemon, listen_raw: i32, watch: std.sys.Si
                     last_pcm = std.sys.Clock.now()
                     mic_chunks += 1
                     UiBridge.level(pcm_level_rms(mout))
+                    // Локальная копия PCM для реплея при transient-обрыве.
+                    if capture.len() + CHUNK_BYTES <= REPLAY_MAX_BYTES {
+                        capture.push_bytes(mout)
+                    }
                     let perr: Option<LiveError> = try {
                         LiveTranscriber.push_pcm(mut d.live, mout)?
                         LiveTranscriber.pump(mut d.live)?
@@ -690,11 +739,19 @@ priv fn daemon_session_attempt(mut d: Daemon, listen_raw: i32, watch: std.sys.Si
                     if perr is .Some {
                         let .Some(pe) = perr else { break }
                         let de: DaemonError = daemon_error_of(pe)
+                        let raw_reason: str = LiveTranscriber.close_reason(d.live)
                         if daemon_state(d) is .Connecting {
                             if daemon_handle_connect_failure(mut d, de, key) { restart_requested = true }
+                        } else if daemon_replay_on_close(mut d, de, raw_reason, capture.len(), replayed) {
+                            daemon_log("event=replay trigger=1011 captured=${capture.len()}")
+                            result = AttemptEnd.Replay
+                            quit = true
+                            break
                         } else {
                             daemon_handle(mut d, .Failed(de))
-                            daemon_log("event=error ${daemon_error_message(de)}")
+                            let reason: str = log_sanitize_reason(raw_reason, key)
+                            let suffix: str = if reason.len() > 0u64 { " reason=${reason}" } else { "" }
+                            daemon_log("event=error ${daemon_error_message(de)}${suffix}")
                         }
                     } else if daemon_autostop_hit(d) {
                         daemon_handle(mut d, .LimitReached)
@@ -702,6 +759,50 @@ priv fn daemon_session_attempt(mut d: Daemon, listen_raw: i32, watch: std.sys.Si
                 }
             }
             i += 1
+        }
+        // Реплей: отдаём записанный PCM с пайсингом, затем activityEnd.
+        if source is .Replay {
+            let .Replay { offset, next_ns } = source else { break }
+            if daemon_state(d) is .Recording {
+                if offset + CHUNK_BYTES <= capture.len() {
+                    if std.sys.Clock.now() >= next_ns {
+                        let chunk: [u8] = capture.slice_mut(offset, offset + CHUNK_BYTES)
+                        let perr: Option<LiveError> = try {
+                            LiveTranscriber.push_pcm(mut d.live, chunk)?
+                            LiveTranscriber.pump(mut d.live)?
+                            Option.None
+                        } catch {
+                            err => Option.Some(err)
+                        }
+                        offset += CHUNK_BYTES
+                        next_ns = std.sys.Clock.now() + REPLAY_STEP_NS
+                        last_pcm = std.sys.Clock.now()
+                        UiBridge.level(pcm_level_rms(chunk))
+                        if perr is .Some {
+                            let .Some(pe) = perr else { break }
+                            let de: DaemonError = daemon_error_of(pe)
+                            let raw_reason: str = LiveTranscriber.close_reason(d.live)
+                            if daemon_state(d) is .Connecting {
+                                if daemon_handle_connect_failure(mut d, de, key) { restart_requested = true }
+                            } else if daemon_replay_on_close(mut d, de, raw_reason, capture.len(), replayed) {
+                                daemon_log("event=replay trigger=1011 captured=${capture.len()}")
+                                result = AttemptEnd.Replay
+                                quit = true
+                                break
+                            } else {
+                                daemon_handle(mut d, .Failed(de))
+                                let reason: str = log_sanitize_reason(raw_reason, key)
+                                let suffix: str = if reason.len() > 0u64 { " reason=${reason}" } else { "" }
+                                daemon_log("event=error ${daemon_error_message(de)}${suffix}")
+                            }
+                        }
+                    }
+                } else {
+                    // Буфер исчерпан: activityEnd, как при повторном Ctrl+Space.
+                    daemon_handle(mut d, .Toggle)
+                }
+            }
+            source = .Replay { offset, next_ns }
         }
         // После батча: сигнал > Idle (Cancel/терминальная ошибка) > Restart.
         if signaled { quit = true; break }
@@ -738,11 +839,19 @@ priv fn daemon_session_attempt(mut d: Daemon, listen_raw: i32, watch: std.sys.Si
             if ferr is .Some {
                 let .Some(fe) = ferr else { break }
                 let de: DaemonError = daemon_error_of(fe)
+                let raw_reason: str = LiveTranscriber.close_reason(d.live)
                 if daemon_state(d) is .Connecting {
                     if daemon_handle_connect_failure(mut d, de, key) { restart_requested = true }
+                } else if daemon_replay_on_close(mut d, de, raw_reason, capture.len(), replayed) {
+                    daemon_log("event=replay trigger=1011 captured=${capture.len()}")
+                    result = AttemptEnd.Replay
+                    quit = true
+                    break
                 } else {
                     daemon_handle(mut d, .Failed(de))
-                    daemon_log("event=error ${daemon_error_message(de)}")
+                    let reason: str = log_sanitize_reason(raw_reason, key)
+                    let suffix: str = if reason.len() > 0u64 { " reason=${reason}" } else { "" }
+                    daemon_log("event=error ${daemon_error_message(de)}${suffix}")
                 }
             }
             if daemon_state(d) is .Idle {
@@ -789,11 +898,17 @@ priv fn daemon_session_attempt(mut d: Daemon, listen_raw: i32, watch: std.sys.Si
                                     daemon_log("event=error ${daemon_error_message(DaemonError.FinalizeTimeout)}")
                                 } else {
                                     let de: DaemonError = daemon_error_of(e)
+                                    let raw_reason: str = LiveTranscriber.close_reason(d.live)
                                     if daemon_state(d) is .Connecting {
                                         if daemon_handle_connect_failure(mut d, de, key) { restart_requested = true }
+                                    } else if daemon_replay_on_close(mut d, de, raw_reason, capture.len(), replayed) {
+                                        daemon_log("event=replay trigger=1011 captured=${capture.len()}")
+                                        result = AttemptEnd.Replay
+                                        quit = true
+                                        break
                                     } else {
                                         daemon_handle(mut d, .Failed(de))
-                                        let reason: str = log_sanitize_reason(LiveTranscriber.close_reason(d.live), key)
+                                        let reason: str = log_sanitize_reason(raw_reason, key)
                                         let suffix: str = if reason.len() > 0u64 { " reason=${reason}" } else { "" }
                                         daemon_log("event=error ${daemon_error_message(de)}${suffix}")
                                     }

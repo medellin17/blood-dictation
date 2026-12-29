@@ -86,15 +86,19 @@ ls -la /run/user/1000/blood-dictation-osd.sock   # сокет резидентн
 Полезные строки журнала (без ключа и текста):
 - `perf stage=toggle_handle|est_dns|est_trust|est_tcp|est_tls|establish|upgrade_sent|ready|first_interim|deliver_*|final` — тайминги, мс.
 - `deliver clipboard_owned=true|false`, `deliver focus_restored=...`, `deliver paste_sent`.
-- `event=ready|interim|final|error <сообщение>`, `session end ... dropped=... mic_chunks=...`.
+- `event=ready|interim|final|error <сообщение>`, `event=replay trigger=1011
+  captured=<байт>`, `session end ... dropped=... mic_chunks=...`.
 
 Типовые проблемы:
 - **`WebSocket закрыт кодом 1011`** — сервер Gemini закрыл сессию (internal
-  error / лимит, `429/5xx`), не наш транспорт; в журнале теперь пишется
-  санитизированный `reason=...`. В `CONNECTING` есть один авто-retry на свежем
-  сокете; в `RECORDING`/`FINALIZING` демон возвращается в IDLE, но если до
-  обрыва пришёл `inputTranscription`, текст вставляется как при таймауте
-  финализации. Если повторяется — зафиксировать время и `reason` из журнала.
+  error / лимит, `429/5xx`), не наш транспорт; в журнале пишется
+  санитизированный `reason=...` (типично `This model is currently experiencing
+  high demand...`). В `CONNECTING` — один авто-retry на свежем сокете; в
+  `RECORDING`/`FINALIZING` при непустом локальном буфере PCM (`event=replay`)
+  записанное аудио один раз отправляется в новую сессию, чтобы не повторять
+  фразу. Если реплей не помог или буфер пуст — вставляется последний
+  `inputTranscription` (как при таймауте финализации), иначе error-путь.
+  При частых `high demand` проверьте тариф/квоту `gemini-transcribe-live-1`.
 - **`StatusNotifierWatcher не найден`** — устаревший/ранний старт трея; текущая
   версия повторяет регистрацию. Проверка:
   `gdbus call --session --dest org.kde.StatusNotifierWatcher --object-path /StatusNotifierWatcher --method org.freedesktop.DBus.Properties.Get org.kde.StatusNotifierWatcher RegisteredStatusNotifierItems`

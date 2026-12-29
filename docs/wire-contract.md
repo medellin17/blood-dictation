@@ -884,3 +884,16 @@ Blood requires Clang 16+»). Причина: без компилятора `bloo
   иначе ошибка терялась из-за `dead=true`. Источник: journal 29.12
   12:50:55/17:56:49/17:58:11, `src/daemon.blood`, `src/main.blood`,
   `src/uibridge.blood`, `src/daemon_tests.blood`.
+- **Реплей PCM при 1011 (2026-12-29, reason `high demand`):** `daemon_session`
+  держит bounded-копию всех PCM-кусков (`REPLAY_MAX_BYTES = 6_400_000`,
+  200 с); при `.Closed{1011}` (или `high demand` в reason) в
+  `RECORDING`/`FINALIZING` демон посылает `DaemonEvent.Replay` вместо
+  `.Failed`: `RECORDING|FINALIZING + Replay → CONNECTING`,
+  `daemon_begin_replay` закрывает ALSA/OSD, вызывает `LiveTranscriber.start`
+  и сохраняет `target_addr`; новая попытка отдаёт буфер с пайсингом
+  `REPLAY_STEP_NS = 40_000_000` (40 мс / 100 мс аудио), затем
+  `daemon_handle(.Toggle)` → `activityEnd` → `Final` → `Sink.deliver`.
+  Реплей не более одного на сессию (`replayed`), при отказе — обычный
+  error-путь/последний `inputTranscription`. Источник: journal 18:16:44 /
+  18:36:53 / 18:37:00, `docs/plan-pcm-replay.md`, `src/main.blood`,
+  `src/daemon.blood`, `src/main_tests.blood`, `src/daemon_tests.blood`.

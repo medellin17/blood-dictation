@@ -93,6 +93,9 @@ pub enum DaemonEvent {
     FailedTerminal(DaemonError),
     /// Таймаут CONNECTING (10 с).
     ConnectTimeout,
+    /// Обрыв WS с transient-кодом при наличии записанного PCM: начать
+    /// реплей в свежую Live-сессию без повторной записи пользователем.
+    Replay,
     /// Отмена пользователем (крестик OSD / `--cancel`): тихо в IDLE, без
     /// вставки и без error-dwell.
     Cancel,
@@ -161,6 +164,8 @@ pub fn daemon_next(state: DaemonState, event: DaemonEvent) -> DaemonState {
             // Ошибка (микрофон/WS) → IDLE, не вставлять; retry только в Connecting.
             .Failed(_) => .Idle,
             .FailedTerminal(_) => .Idle,
+            // Реплей записанного PCM после transient-обрыва → новая попытка.
+            .Replay => .Connecting,
             // PcmChunk / KeepaliveTimer / Interim / Document — остаёмся.
             _ => .Recording,
         },
@@ -171,6 +176,8 @@ pub fn daemon_next(state: DaemonState, event: DaemonEvent) -> DaemonState {
             // Ошибка / отмена → IDLE, текст не вставляется.
             .Failed(_) => .Idle,
             .FailedTerminal(_) => .Idle,
+            // Реплей записанного PCM вместо потери фразы при 1011.
+            .Replay => .Connecting,
             .Cancel => .Idle,
             // Повторный Toggle — остаёмся в FINALIZING (ответ байтом FINALIZING,
             // новой сессии нет; SPEC §4,PLAN строка 76).
@@ -499,6 +506,16 @@ priv fn daemon_recording_effects(mut d: Daemon, event: DaemonEvent)
             UiBridge.document(text)
             d.state = next
         },
+        .Replay => {
+            let lerr: Option<LiveError> = daemon_begin_replay(mut d)
+            if lerr is .Some {
+                let .Some(le) = lerr else { d.state = next; return () }
+                UiBridge.error(daemon_error_message(daemon_error_of(le)))
+                d.state = .Idle
+                return ()
+            }
+            d.state = next
+        },
         .KeepaliveTimer => {
             let lerr: Option<LiveError> = try { LiveTranscriber.push_keepalive(mut d.live)?; Option.None } catch {
                 err => Option.Some(err)
@@ -528,7 +545,7 @@ priv fn daemon_recording_effects(mut d: Daemon, event: DaemonEvent)
 /// IDLE без вставки; повторный toggle — остаётся FINALIZING, новой сессии
 /// нет (PLAN lines 76-79).
 priv fn daemon_finalizing_effects(mut d: Daemon, event: DaemonEvent)
-    needs { UiBridge, Sink } {
+    needs { UiBridge, Sink, PcmDevice, std.sys.Random, std.sys.Clock } {
     let cur: DaemonState = d.state
     let next: DaemonState = daemon_next(cur, event)
     match event {
@@ -553,6 +570,16 @@ priv fn daemon_finalizing_effects(mut d: Daemon, event: DaemonEvent)
             UiBridge.error(daemon_error_message(e))
             d.state = .Idle
         },
+        .Replay => {
+            let lerr: Option<LiveError> = daemon_begin_replay(mut d)
+            if lerr is .Some {
+                let .Some(le) = lerr else { d.state = next; return () }
+                UiBridge.error(daemon_error_message(daemon_error_of(le)))
+                d.state = .Idle
+                return ()
+            }
+            d.state = next
+        },
         .Cancel => {
             // Отмена на этапе финализации: файл не вставляем, OSD закрываем.
             d.target_addr = Option.None
@@ -573,6 +600,22 @@ priv fn daemon_close_mic(mut d: Daemon) -> bool needs { PcmDevice } {
         MicError.Underrun => false,
     }
     r
+}
+
+/// Реплей записанного PCM в свежую Live-сессию: закрыть ALSA и OSD,
+/// сбросить протокольное состояние (новый nonce, пустой queue/doc),
+/// сохранить целевое окно и сбросить дедлайн/лимит reconnect-attempt'ов.
+priv fn daemon_begin_replay(mut d: Daemon) -> Option<LiveError>
+    needs { UiBridge, PcmDevice, std.sys.Random, std.sys.Clock } {
+    let _cl: bool = daemon_close_mic(mut d)
+    UiBridge.close()
+    let lerr: Option<LiveError> = try { LiveTranscriber.start(mut d.live)?; Option.None } catch {
+        err => Option.Some(err)
+    }
+    if lerr is .Some { return lerr }
+    d.connect_deadline_ns = std.sys.Clock.now() + CONNECT_TIMEOUT_S * 1_000_000_000
+    d.retries_left = MAX_CONNECT_RETRIES
+    Option.None
 }
 
 /// Неблокирующий старт финализации: activityEnd в хвост очереди +

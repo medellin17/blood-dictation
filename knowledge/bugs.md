@@ -2,6 +2,19 @@
 
 append-only; новые записи сверху. Дата, источник (`файл:строка`/journal/живой тест).
 
+## 2026-12-29 — частый 1011: high demand на gemini-transcribe-live-1
+- Симптом: WS закрывается `1011` в случайный момент (и через 2 с, и на 25-й,
+  и после стопа); текст теряется, фразу приходится диктовать заново.
+- Корень: `reason=This model is currently experiencing high demand. Spikes in
+  demand are usually temporary. Please try again later.` — серверный
+  `429/RESOURCE_EXHAUSTED`, маппится Live API в close `1011`; не транспорт,
+  не лимит 10 мин, не протокол `activityEnd`.
+- Фикс: локальный bounded-буфер PCM (200 с / 6.4 МиБ) + `DaemonEvent.Replay` —
+  записанное аудио один раз отправляется в свежую Live-сессию с пайсингом
+  2.5×, затем обычная вставка в исходное окно. Источник: journal 29.12
+  18:16:44/18:36:53/18:37:00, `docs/plan-pcm-replay.md`, `src/main.blood`,
+  `src/daemon.blood`, `blood test` 68/68.
+
 ## 2026-12-29 — стоп после диктовки молча не вставил и не скопировал текст
 - Симптом: расшифровка шла (interim), второй CTRL+SPACE → `FINALIZING`, но
   вставки нет, буфер обмена не обновлён; Ctrl+V/Super+V вставляют старое.
