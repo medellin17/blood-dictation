@@ -972,8 +972,10 @@ priv fn daemon_session_attempt(mut d: Daemon, listen_raw: i32, watch: std.sys.Si
     let _pc: bool = try { std.sys.Poll.close(mut poller)?; true } catch {
         std.sys.IoError { .. } => false
     }
-    // Итог попытки: при Restart сессия продолжается в новой попытке.
+    // Итог попытки: Restart/Replay продолжаются в новой попытке уже вне
+    // этой функции; иначе сессия терминальна и логируется один раз.
     if result is .Restart { return AttemptEnd.Restart }
+    if result is .Replay { return AttemptEnd.Replay }
     let dropped: u64 = LiveTranscriber.dropped(d.live)
     let sent: u64 = LiveTranscriber.sent_bytes(d.live)
     let _log: bool = try {
