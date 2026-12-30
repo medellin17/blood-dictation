@@ -16,3 +16,9 @@ __pycache__/
 *.srcinfo
 /blood-dictation-*.tar.gz
 /blood-0.0.25-linux-*.tar.gz
+
+# сгенерированные wayland-scanner файлы и тест нативного OSD
+/deploy/native-osd/blood-overlay
+/deploy/native-osd/osd-test
+/deploy/native-osd/protocol/*-client-protocol.h
+/deploy/native-osd/protocol/*-client-protocol.c

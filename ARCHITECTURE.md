@@ -13,7 +13,8 @@ last_verified: 2026-12-27
 Режимы входа (`src/main.blood`): `daemon` (по умолчанию), `--toggle` (stateless
 клиент: 1 байт `0x01` в сокет → 1 байт состояния), `--tui <sock>` (legacy
 терминальный рендер в `foot`; живой OSD — резидентный плагин Omarchy shell
-`deploy/omarchy-plugin/blood-dictation`, fallback — `deploy/blood-overlay.py`).
+`deploy/omarchy-plugin/blood-dictation`, fallback — нативный
+   `deploy/native-osd/blood-overlay`).
 
 Поток одной диктовки:
 
@@ -22,8 +23,8 @@ CTRL+SPACE → --toggle → Unix-сокет → Daemon.handle(.Toggle)
   ├─ MicSource.open (ALSA, первым — пре-ролл копится сразу)
   ├─ FocusGuard.capture_target (hyprctl activewindow -j)
   ├─ UiBridge.spawn (подключение к резидентному OSD Omarchy shell на
-  │   $XDG_RUNTIME_DIR/blood-dictation-osd.sock; fallback — python3
-  │   deploy/blood-overlay.py с ленивым attach по tick)
+  │   $XDG_RUNTIME_DIR/blood-dictation-osd.sock; fallback —
+  │   deploy/native-osd/blood-overlay с ленивым attach по tick)
   └─ LiveTranscriber.start (сборка upgrade-запроса)
 → daemon: тёплый транспорт (TCP+TLS установлен в IDLE, probe 0.2 мс;
   после сессии прогрев отложен на 300 мс) → upgrade →
@@ -52,7 +53,7 @@ CTRL+SPACE → --toggle → Unix-сокет → Daemon.handle(.Toggle)
 | `src/deliver.blood` | `copy(text)` и `deliver(text, addr)`: `wl-copy` → проверка владения → фокус → `wtype -M ctrl v -m ctrl` | `Sink.Real` |
 | `src/uibridge.blood` | per-daemon Unix-сокет OSD, кадры `S/I/D/E/L/C` (`A` — attach), снапшот, очередь до attach (32, drop-oldest), `tick`/`state`/`level`, dwell ошибки | `UiBridge.Foot` / `None` |
 | `deploy/omarchy-plugin/blood-dictation` | Резидентный OSD в Omarchy shell (Quickshell): `SocketServer` на `$XDG_RUNTIME_DIR/blood-dictation-osd.sock`, парсер hex-кадров, маленький `PanelWindow` (слой overlay, низ по центру, keyboard none) по размеру карточки 184/216/392×40(+текст до 64px), волна по `'L'`, таймер, каретка, ✕-отмена; цвета из темы shell | живёт в долгоживущем `omarchy-shell`, на сессию отдельных процессов нет |
-| `deploy/blood-overlay.py` | Fallback OSD: GTK4 + gtk4-layer-shell, тот же протокол кадров, cairo-рендерер | процесс на сессию, только если резидентный плагин недоступен |
+| `deploy/native-osd/` | Fallback OSD на C99: `libwayland-client` + `zwlr_layer_shell_v1` v4 + `wl_shm` + `cairo`/`freetype2`, тот же бинарный протокол кадров, канон вида `Service.qml`, бинарник ~52 КБ, PSS ~2–7 МБ | процесс на сессию, только если резидентный плагин недоступен |
 | `src/ui.blood` | legacy TUI-процесс (`--tui`): connect, `A`, парсер кадров (вкл. `'L'`), санитизация, компактный рендер (`ui_live_excerpt`: последняя фраза/хвост ≤120 символов), ≤10 Гц, poll 10 мс | `ui_built` через `pkg/tui` |
 | `tray/` (`src/main.blood`, `src/dbus.blood`) | SNI-иконка + dbusmenu «Выйти из приложения»: минимальный D-Bus wire-кодек (SASL EXTERNAL, Hello, RequestName, AddMatch, method call/return) поверх `std.sys.Unix`; рукопожатие/вызовы без внешних зависимостей | отдельный systemd-сервис `blood-dictation-tray` (бинарник `blood_tray`, ~2.5 МиБ RSS) |
 | `deploy/blood-tray.py` | legacy python-dbus helper (не используется юнитом) | — |
@@ -68,7 +69,7 @@ CTRL+SPACE → --toggle → Unix-сокет → Daemon.handle(.Toggle)
 | Протокол Live-сессии (`phase`, `doc`, очередь, `tx`) | `LiveTranscriber` | управляется из poll-цикла демона |
 | Устройство микрофона | `MicSource` | открывается в `.Toggle`, закрывается на stop/ошибке |
 | OSD-соединение, очередь кадров | `UiFootState` под `Mutex` | `tick`/`state`/`interim`/`document`/`level`/`error`/`close` |
-| Вид OSD (режим, текст, уровни, таймер) | плагин `medellin17.blood-dictation` в `omarchy-shell` (fallback — процесс `blood-overlay.py`) | в shell живёт постоянно, поверхность видна только на сессию |
+| Вид OSD (режим, текст, уровни, таймер) | плагин `medellin17.blood-dictation` в `omarchy-shell` (fallback — процесс `blood-overlay`) | в shell живёт постоянно, поверхность видна только на сессию |
 | Буфер обмена | `wl-copy --sensitive` (отделённый потомок) | живёт, пока не перезапишут/не остановят сервис |
 | Сокет демона | `$XDG_RUNTIME_DIR/blood-dictation.sock` (0600) | stale unlink перед bind, unlink на выходе |
 | TUI-сокет | `$XDG_RUNTIME_DIR/blood-dictation-tui-<pid>` (0600) | stale unlink на spawn |
@@ -84,7 +85,7 @@ CTRL+SPACE → --toggle → Unix-сокет → Daemon.handle(.Toggle)
 - **OSD не на hot-path:** `UiBridge.spawn` сначала пробует фиксированный
   сокет `$XDG_RUNTIME_DIR/blood-dictation-osd.sock` (резидентный плагин
   Quickshell) и шлёт кадры hex-строкой построчно; если сокета нет — fallback
-  на per-session `python3 deploy/blood-overlay.py <sock>` с ленивым attach.
+  на per-session `deploy/native-osd/blood-overlay <sock>` (бинарные кадры, `UI_ATTACH_READ_MS = 500`) с ленивым attach.
   На stop/отмене OSD закрывается сразу.
 - **OSD по мотивам Handy, но без Tauri/React:** `PanelWindow` размером с
   карточку (слой overlay, низ по центру, keyboard none), скруглённая карточка,
@@ -92,7 +93,7 @@ CTRL+SPACE → --toggle → Unix-сокет → Daemon.handle(.Toggle)
   `'L'`), таймер, каретка, ✕-отмена; цвета — из темы Omarchy.
 - **OSD-протокол — один на три рендера:** бинарные кадры `S/I/D/E/L/C`
   понимают резидентный Quickshell-плагин (hex-транспорт),
-  `deploy/blood-overlay.py` (fallback) и legacy `src/ui.blood --tui`.
+  `deploy/native-osd/blood-overlay` (fallback, бинарные кадры) и legacy `src/ui.blood --tui`.
 - **Доставка синхронна в конце сессии:** суммарно ~33 мс типично; при пустом
   финале/отказе/не-речи не вставляем; без целевого окна — только `copy` в буфер.
   Целевое окно фиксируется на старте и перезахватывается на toggle-стопе в
@@ -106,7 +107,7 @@ CTRL+SPACE → --toggle → Unix-сокет → Daemon.handle(.Toggle)
   `FinalizeTimeout`, иначе error-путь без вставки.
 - **Ошибка после stop видна в OSD:** `UiBridge.close()` на stop закрывает OSD
   и помечает состояние `dead`; при ошибке финализации `UiBridge.error()`
-  переоткрывает резидентный OSD (`ui_open_session`), показывает кадр `'E'`
+  переоткрывает OSD (`ui_open_session`: резидентный либо нативный fallback), показывает кадр `'E'`
   с dwell ≥2 с и только затем закрывает соединение; legacy TUI ради ошибки
   не поднимается.
 - **Ошибки типизированы** (`DaemonError`, `LiveError`, `MicError`) и рендерятся
@@ -138,8 +139,8 @@ CTRL+SPACE → --toggle → Unix-сокет → Daemon.handle(.Toggle)
 - OSD — резидентный плагин Omarchy shell: отдельных процессов на сессию нет,
   `omarchy-shell` добавляет ~4.1 МиБ PSS только на время показа (маленький
   `PanelWindow`; полноэкранный `OverlayWindow` давал +16.4 МиБ). Fallback
-  `deploy/blood-overlay.py` (python3 + GTK4) запускается только без плагина
-  (PSS ~47 МБ на сессию).
+  `deploy/native-osd/blood-overlay` (C99 + layer-shell v4) запускается только без плагина
+  (PSS ~2–7 МБ на сессию вместо ~47 МБ у прежнего GTK4).
 - Кнопка ✕ в OSD отменяет текущую сессию: клик → `CANCEL_BYTE (0x02)` в
   основной сокет → `DaemonEvent.Cancel` → тихо IDLE без вставки, OSD закрыт
   (то же делает CLI `blood_dictation --cancel`).

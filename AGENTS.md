@@ -18,12 +18,13 @@ Git-репозиторий (ветка `master`); `blood_dictation` и `*.env` �
 Commit/push — только по явной команде пользователя.
 
 ```bash
+make -C deploy/native-osd && make -C deploy/native-osd check
 blood check && blood lint && blood test && blood build --release --opt z --lto full -o blood_dictation
 systemctl --user is-active blood-dictation blood-dictation-tray
 journalctl --user -u blood-dictation --no-pager
 ```
 
-`blood lint` выходит 0 при 7 принятых advice; `blood test` — 69/69 passed.
+`blood lint` выходит 0 при 7 принятых advice; `blood test` — 71/71 passed.
 
 ## Состав
 
@@ -37,19 +38,20 @@ journalctl --user -u blood-dictation --no-pager
 - `src/uibridge.blood` — сокет OSD (кадры `S/I/D/E/L/C`), `level` (RMS);
   сначала подключается к резидентному OSD Omarchy shell
   (`$XDG_RUNTIME_DIR/blood-dictation-osd.sock`, кадры hex-строкой на строку),
-  иначе fallback на `deploy/blood-overlay.py`.
+  иначе fallback на нативный `deploy/native-osd/blood-overlay`.
 - `deploy/omarchy-plugin/blood-dictation/` — резидентный OSD-плагин Omarchy
   shell (Quickshell: `SocketServer` + маленький `PanelWindow` по размеру
   карточки); на этой машине слинкован в
   `~/.config/omarchy/plugins/medellin17.blood-dictation` и включён в
-  `~/.config/omarchy/shell.json`. `deploy/blood-overlay.py` — fallback OSD
+  `~/.config/omarchy/shell.json`. `deploy/native-osd/` — нативный fallback OSD
   (GTK4 + layer-shell); `src/ui.blood` — legacy TUI (`--tui`) и парсер кадров.
 - `tray/` — трей на Blood (`tray/src/main.blood`, `tray/src/dbus.blood` — свой
   минимальный D-Bus wire-кодек; сборка `cd tray && blood build --release --opt z --lto full -o ../blood_tray`,
   тесты 4/4); `deploy/blood-dictation-tray.service` запускает `blood_tray`.
   `deploy/blood-tray.py` — legacy python-dbus helper (не используется).
-- `deploy/` — systemd-юниты демона и трея, оверлей (`blood-overlay.py`,
-  python3-gi/gtk4/gtk4-layer-shell).
+- `deploy/native-osd/` — нативный fallback OSD (C99, `libwayland-client` +
+  `zwlr_layer_shell_v1` v4 + `wl_shm` + `cairo`/`freetype2`, ~52 КБ).
+- `deploy/` — systemd-юниты демона и трея; legacy `blood-overlay.py` не используется.
 
 ## Правила проекта
 
@@ -59,7 +61,7 @@ journalctl --user -u blood-dictation --no-pager
   Omarchy menu. OSD — резидентный плагин Omarchy shell
   (`deploy/omarchy-plugin/blood-dictation`, Quickshell `SocketServer` +
   `PanelWindow` по размеру карточки, без фокуса, правило Hyprland не нужно);
-  fallback — `deploy/blood-overlay.py` (GTK4 layer-shell). `hyprland.lua`-правило
+  fallback — `deploy/native-osd/blood-overlay` (нативный layer-shell v4). `hyprland.lua`-правило
   для `blood-dictation-tui` относится только к legacy `foot --tui`.
   Hyprland 0.56 Lua: фокус только через
   `hl.dispatch(hl.dsp.focus({window='address:...'}))`.

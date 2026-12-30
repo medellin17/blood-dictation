@@ -24,7 +24,7 @@ Git: это git-репозиторий (ветка master, origin GitHub medelli
 - src/main.blood, src/uibridge.blood, src/daemon.blood, src/live.blood,
   src/mic.blood, src/deliver.blood, src/focus.blood
 - tray/ (Blood-трей), deploy/omarchy-plugin/blood-dictation/ (Quickshell OSD),
-  deploy/blood-overlay.py (fallback), deploy/*.service
+  deploy/native-osd/ (нативный fallback), deploy/*.service
 
 === Жёсткие ограничения ===
 - GEMINI_API_KEY не логировать/не цитировать; только из
@@ -65,8 +65,8 @@ journalctl --user -u blood-dictation --no-pager
   слинкован в ~/.config/omarchy/plugins/, включён в ~/.config/omarchy/shell.json).
   Слушает `$XDG_RUNTIME_DIR/blood-dictation-osd.sock`; демон UiBridge.spawn
   подключается первым и шлёт кадры S/I/D/E/L/C hex-строками построчно.
-  Fallback — deploy/blood-overlay.py (GTK4 layer-shell, процесса на сессию нет
-  при живом плагине). Память: omarchy-shell +4.1 МиБ PSS только на время
+  Fallback — deploy/native-osd/blood-overlay (C99 layer-shell, процесса на
+  сессию нет при живом плагине). Память: omarchy-shell +4.1 МиБ PSS только на время
   показа.
 - Память демона: свежий ~8 МиБ RSS / ~4.9 МиБ PSS (с warm), после 5 сессий
   плато ~11.8 МиБ RSS / ~6.7 МиБ PSS (утечки нет; malloc_trim даёт ~0.4 МиБ —

@@ -506,7 +506,7 @@ test "handle: cancel in FINALIZING — IDLE, no paste" {
     assert delivers == 0
 }
 
-test "handle: empty final in FINALIZING — not pasted, error, IDLE" {
+test "handle: empty final in FINALIZING — not pasted, quiet close, IDLE" {
     let ust = std.sync.Shared.new_mutex<UiFakeState>(UiFakeState {})
     let uh = ust.share()
     let fst = std.sync.Shared.new_mutex<FocusFakeState>(FocusFakeState {})
@@ -542,10 +542,10 @@ test "handle: empty final in FINALIZING — not pasted, error, IDLE" {
     let last_err: str = std.sync.Shared.with_mutex<UiFakeState, str>(ust, |mut s: UiFakeState| -> str { s.last_error.clone() })
     let closes: u64 = std.sync.Shared.with_mutex<UiFakeState, u64>(ust, |mut s: UiFakeState| -> u64 { s.close_count })
     assert delivers == 0
-    assert errors == 1
-    assert last_err == "пустая расшифровка"
-    // OSD закрыт сразу на stop (FINALIZING), не ждёт финала/ошибки.
-    assert closes == 1
+    assert errors == 0
+    assert last_err == ""
+    // OSD закрыт сразу на stop (FINALIZING) и тихо на пустом финале, без error-dwell.
+    assert closes == 2
 }
 
 test "handle: final pastes to target and closes TUI" {
@@ -1235,4 +1235,70 @@ test "handle: toggle in CONNECTING restarts without UI changes; retry once then 
     assert spawns == 2u64
     assert errors == 2u64
     assert closes == 0u64
+}
+
+test "UiBridge.Foot: attach window covers native OSD startup (500ms)" {
+    // Нативный OSD поднимается дольше прежних 100 мс; окно выровнено с
+    // ATTACH_TIMEOUT_MS (src/daemon.blood:13).
+    assert UI_ATTACH_READ_MS == 500u64
+    let st = ui_foot_state_new_local()
+    provide { std.sys.Host, UiBridge.Foot(move st) } {
+        let path_opt: Option<str> = tui_socket_path()
+        assert path_opt is .Some
+        let sock: str = path_opt ?? ""
+        assert UiBridge.spawn(.Connecting, "")
+        let peer_fd: std.os.Fd = std.sys.Unix.connect(sock)?
+        let peer: i32 = std.os.into_raw(move peer_fd)
+        let pf: std.os.Fd = std.os.from_raw(peer)
+        let a: [u8] = "A"
+        let _sa: bool = try { std.sys.Net.send(pf, a)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        let _pf: i32 = std.os.into_raw(move pf)
+        UiBridge.interim("поздний attach")
+        let t1: u8 = peer_read_u8(peer) ?? 0xFFu8
+        assert t1 == UI_TAG_SNAPSHOT
+        let s1: u8 = peer_read_u8(peer) ?? 0xFFu8
+        assert s1 == daemon_state_byte(.Connecting)
+        assert peer_read_len(peer) == 0u64
+        let t2: u8 = peer_read_u8(peer) ?? 0xFFu8
+        assert t2 == UI_TAG_INTERIM
+        UiBridge.close()
+        peer_close(peer)
+        assert peer_socket_gone(sock)
+    }
+}
+
+test "UiBridge.Foot: error after close reopens fallback OSD" {
+    let st = ui_foot_state_new_local()
+    provide { std.sys.Host, UiBridge.Foot(move st) } {
+        let path_opt: Option<str> = tui_socket_path()
+        assert path_opt is .Some
+        let sock: str = path_opt ?? ""
+        assert UiBridge.spawn(.Connecting, "")
+        UiBridge.close()
+        assert peer_socket_gone(sock)
+        // Ошибка финализации приходит после stop: fallback переоткрывается,
+        // держит dwell и закрывается, после чего новая сессия снова работает.
+        UiBridge.error("таймаут финализации")
+        assert UiBridge.spawn(.Connecting, "")
+        let peer_fd: std.os.Fd = std.sys.Unix.connect(sock)?
+        let peer: i32 = std.os.into_raw(move peer_fd)
+        let pf: std.os.Fd = std.os.from_raw(peer)
+        let a: [u8] = "A"
+        let _sa: bool = try { std.sys.Net.send(pf, a)?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        let _pf: i32 = std.os.into_raw(move pf)
+        UiBridge.interim("после ошибки")
+        let t1: u8 = peer_read_u8(peer) ?? 0xFFu8
+        assert t1 == UI_TAG_SNAPSHOT
+        assert (peer_read_u8(peer) ?? 0xFFu8) == daemon_state_byte(.Connecting)
+        assert peer_read_len(peer) == 0u64
+        let t2: u8 = peer_read_u8(peer) ?? 0xFFu8
+        assert t2 == UI_TAG_INTERIM
+        UiBridge.close()
+        peer_close(peer)
+        assert peer_socket_gone(sock)
+    }
 }

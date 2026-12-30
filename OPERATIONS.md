@@ -11,11 +11,12 @@ last_verified: 2026-12-27
 ```bash
 export PATH="$HOME/.blood/bin:$PATH"
 cd /mnt/disk-e/vibecoding/Projects/blood-dictation
+make -C deploy/native-osd && make -C deploy/native-osd check
 blood check && blood lint && blood test && blood build --release --opt z --lto full -o blood_dictation
 (cd tray && blood check && blood test && blood build --release --opt z --lto full -o ../blood_tray)
 ```
 
-Ожидаемо: `check` ок, `lint` exit 0 (7 принятых advice), `test` 69/69 passed,
+Ожидаемо: `check` ок, `lint` exit 0 (7 принятых advice), `test` 71/71 passed,
 `build` создаёт `blood_dictation` (исключён в `.gitignore`). Blood — `v0.0.25`
 (пин `toolchain: "0.0.25"` в `package.blood`; глобальный `~/.blood/default`
 тоже `v0.0.25`, тулчейн `0.0.23` удалён), зависимости `http`, `tui`, `audio`
@@ -45,7 +46,7 @@ systemctl --user restart blood-dictation blood-dictation-tray   # после п�
   и id `medellin17.blood-dictation` в `~/.config/omarchy/shell.json` → `"plugins"`
   (hot-reload). Демон подключается к его сокету
   `$XDG_RUNTIME_DIR/blood-dictation-osd.sock`; fallback — прежний
-  `python3 <repo>/deploy/blood-overlay.py <sock>` (GTK4/layer-shell, только
+  `<repo>/deploy/native-osd/blood-overlay <sock>` (C99 + Wayland layer-shell v4, `BLOOD_OSD_DEBUG=1` для диагностики кадров без текста, только
   если плагин недоступен): слой `overlay`, namespace
   `blood-dictation-overlay`, снизу по центру, отступ 67 px,
   `keyboard_mode = none` (фокус не забирает). Правило Hyprland не требуется
@@ -58,8 +59,8 @@ systemctl --user restart blood-dictation blood-dictation-tray   # после п�
   точка-акцент (пульс), волна из 9 столбиков по реальному RMS микрофона,
   таймер и ✕ (в shell-плагине — `PanelWindow` по размеру карточки, без
   отдельного процесса; +~4 МБ PSS `omarchy-shell` на время показа).
-  Fallback требует `python3-gi`, `gtk4`, `gtk4-layer-shell`; процесс живёт
-  только во время сессии (PSS ~47 МБ). Клик по ✕ (с hover-подсветкой) отменяет диктовку: шлёт
+  Fallback требует `wayland`, `cairo`, `freetype2`, `ttf-liberation`; процесс живёт
+  только во время сессии (PSS ~2–7 МБ вместо ~47 МБ у прежнего GTK4). Клик по ✕ (с hover-подсветкой) отменяет диктовку: шлёт
   `0x02` в основной сокет → `DaemonEvent.Cancel` → тихо IDLE, без вставки и
   без ошибки, OSD закрывается; то же из CLI — `blood_dictation --cancel`.
 

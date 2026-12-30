@@ -1,5 +1,24 @@
 # Changelog
 
+## 2026-12-31 — v0.2.0: нативный OSD вместо Python/GTK4
+
+- Вместо `python3 deploy/blood-overlay.py` (PSS ~47 МБ на сессию) работает
+  нативный fallback `deploy/native-osd/blood-overlay` (C99, `libwayland-client`
+  + `zwlr_layer_shell_v1` v4 + `wl_shm` + `cairo`/`freetype2`, ~52 КБ,
+  PSS ~2–7 МБ; живой замер без Omarchy-сокета — 3.45 МБ).
+  Канон вида — резидентный `Service.qml`; бинарный протокол кадров
+  `S/I/D/E/L/C` и Omarchy-путь не изменились.
+- `UiBridge`: `overlay_bin_path`, `UI_ATTACH_READ_MS` 100→500 мс,
+  `UiBridge.error()` переоткрывает и fallback после `close()`; 3 теста
+  `UiBridge.Foot` изолированы от файловой системы (`overlay_bin="true"`).
+- Пустая расшифровка больше не показывает «Ошибка: пустая расшифровка»:
+  `daemon_deliver_or_error` тихо вызывает `UiBridge.close()` и уходит в IDLE.
+- `PKGBUILD`: убраны `gtk4`, `gtk4-layer-shell`, `python-gobject`; добавлены
+  `wayland`, `cairo`, `freetype2`, `ttf-liberation`; `make -C deploy/native-osd`
+  в `build()`. `makepkg` проверен с локальной подменой `source`.
+- `make -C deploy/native-osd check` (парсер/UTF-8/tailText/тема),
+  `blood check`, `lint`, `test` 71/71, живые скриншоты обоих путей OSD.
+
 ## 2026-12-30 — v0.1.1: плотная сборка (размер и RAM)
 
 - Оба бинарника собираются с `--release --opt z --lto full` (PKGBUILD и локальные

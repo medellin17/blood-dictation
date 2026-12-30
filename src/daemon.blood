@@ -653,7 +653,9 @@ priv fn daemon_begin_finalize(mut d: Daemon) -> Option<LiveError>
 priv fn daemon_deliver_or_error(mut d: Daemon, text: str)
     needs { UiBridge, Sink } {
     if text.len() == 0 {
-        UiBridge.error(daemon_error_message(DaemonError.EmptyTranscript))
+        // Пустая расшифровка — не ошибка пользователя: ничего не вставляем
+        // и тихо закрываем OSD без error-dwell.
+        UiBridge.close()
         d.state = .Idle
         return ()
     }

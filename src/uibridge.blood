@@ -33,8 +33,9 @@ pub const UI_TAG_CLOSE: u8 = 0x43 // 'C'
 pub const UI_TAG_LEVEL: u8 = 0x4C // 'L'
 pub const UI_TAG_ATTACH: u8 = 0x41 // 'A' (TUI→демон)
 
-/// Ожидание 'A'-байта после accept (TUI шлёт его сразу после connect).
-priv const UI_ATTACH_READ_MS: u64 = 100
+/// Ожидание 'A'-байта после accept: нативный OSD поднимается дольше
+/// Python/GTK-скрипта; выровнено с ATTACH_TIMEOUT_MS = 500 (src/daemon.blood).
+priv const UI_ATTACH_READ_MS: u64 = 500
 
 pub service UiBridge default UiBridge.None {
     /// Запустить TUI-процесс (`foot --app-id=blood-dictation-tui <self> --tui`)
@@ -97,18 +98,20 @@ priv struct UiFootState {
     priv snap_text: str = "",
     priv resident: bool = false,
     priv resident_enabled: bool = true,
+    /// Переопределение команды OSD для тестов ("" — резолвинг по argv[0] демона).
+    priv overlay_bin: str = "",
     priv queue: Vec<Vec<u8>>,
 }
 
 /// Конструктор состояния для `provide { UiBridge.Foot(move st) }` в main.
 pub fn ui_foot_state_new() -> std.sync.Mutex<UiFootState> {
-    std.sync.Mutex.new<UiFootState>(UiFootState { queue: Vec.new<Vec<u8>>(), resident_enabled: true })
+    std.sync.Mutex.new<UiFootState>(UiFootState { queue: Vec.new<Vec<u8>>(), resident_enabled: true, overlay_bin: "" })
 }
 
-/// Конструктор для тестов: только per-session TUI-сокет, без подключения к
-/// резидентному OSD (иначе тесты зависели бы от запущенного Omarchy shell).
+/// Конструктор для тестов: только per-session сокет, без подключения к
+/// резидентному OSD и без зависимости от собранного нативного бинарника.
 pub fn ui_foot_state_new_local() -> std.sync.Mutex<UiFootState> {
-    std.sync.Mutex.new<UiFootState>(UiFootState { queue: Vec.new<Vec<u8>>(), resident_enabled: false })
+    std.sync.Mutex.new<UiFootState>(UiFootState { queue: Vec.new<Vec<u8>>(), resident_enabled: false, overlay_bin: "true" })
 }
 
 /// Открыть OSD-сессию: резидентный Quickshell или fallback-оверлей.
@@ -166,7 +169,7 @@ priv fn ui_open_session(st: view std.sync.Mutex<UiFootState>, state: DaemonState
         }
         if attached_resident { return true }
     }
-    // 2. Fallback: per-session Python/GTK4 оверлей (как раньше).
+    // 2. Fallback: нативный layer-shell OSD (per-session процесс).
     let path: Option<str> = tui_socket_path()
     if path is .None { return false }
     let .Some(sock) = path else { return false }
@@ -174,7 +177,8 @@ priv fn ui_open_session(st: view std.sync.Mutex<UiFootState>, state: DaemonState
     let _gone: bool = try { std.sys.Fs.remove(sock)?; true } catch {
         std.sys.IoError { .. } => false
     }
-    let outcome: UiSpawnOutcome = try { ui_spawn_inner(sock, state_byte, text)? } catch {
+    let overlay_bin: str = std.sync.Mutex.with<UiFootState, str>(st, |mut s: UiFootState| -> str { s.overlay_bin.clone() })
+    let outcome: UiSpawnOutcome = try { ui_spawn_inner(sock, state_byte, text, overlay_bin)? } catch {
         std.sys.IoError { .. } => UiSpawnOutcome.Refused
     }
     match outcome {
@@ -282,14 +286,11 @@ layer UiBridge.Foot(move st: std.sync.Mutex<UiFootState>): UiBridge
         let dead: bool = std.sync.Mutex.with<UiFootState, bool>(st, |mut s: UiFootState| -> bool { s.dead })
         if dead {
             // Stop закрывает OSD сразу (UiBridge.close → dead); ошибка
-            // финализации (например, WS 1011) приходит позже. Для резидентного
-            // OSD переоткрываем соединение, чтобы показать причину вместо
-            // тихого отказа; legacy TUI ради ошибки не поднимаем.
-            let rp_opt: Option<str> = osd_resident_socket_path()
-            let resident_enabled: bool = std.sync.Mutex.with<UiFootState, bool>(st, |mut s: UiFootState| -> bool { s.resident_enabled })
-            if resident_enabled && rp_opt is .Some {
-                let _ok: bool = ui_open_session(st, .Idle, "")
-            }
+            // финализации (например, WS 1011) приходит позже. Переоткрываем
+            // OSD: резидентный Quickshell-сокет либо нативный fallback (в
+            // тестах guard resident_enabled в ui_open_session не пускает к
+            // живому сокету, а overlay_bin="true" не требует бинарника).
+            let _ok: bool = ui_open_session(st, .Idle, "")
             let still_dead: bool = std.sync.Mutex.with<UiFootState, bool>(st, |mut s: UiFootState| -> bool { s.dead })
             if still_dead { return () }
         }
@@ -441,7 +442,7 @@ priv fn ui_close_fd(raw: i32) -> bool needs { std.sys.Net } {
 /// ожидание attach ≤ATTACH_TIMEOUT_MS → detach потомка (foot живёт, TUI в нём).
 /// Отказ spawn (нет foot) — cleanup и Refused; таймаут attach — Detached
 /// (лайнер жив для позднего attach).
-priv fn ui_spawn_inner(sock: str, snap_state: u8, snap_text: str) -> UiSpawnOutcome
+priv fn ui_spawn_inner(sock: str, snap_state: u8, snap_text: str, overlay_bin: str) -> UiSpawnOutcome
     needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
     // Путь себя — до listen, чтобы отказ не оставлял открытого лайнера.
     let self_path: str = std.sys.Process.self_path()?
@@ -454,17 +455,16 @@ priv fn ui_spawn_inner(sock: str, snap_state: u8, snap_text: str) -> UiSpawnOutc
         std.sys.IoError { .. } => false
     }
     let _l0: i32 = std.os.into_raw(move lis)
-    // OSD-оверлей: GTK4 layer-shell (deploy/blood-overlay.py) рядом с бинарником;
-    // запускается на каждую сессию, подключается к сокету и шлёт 'A'.
-    let script: str = overlay_script_path(self_path)
-    let cmd: std.sys.Command = std.sys.command("python3")
-    std.sys.arg(mut cmd, script)
+    // Нативный OSD рядом с бинарником демона; запускается на каждую сессию,
+    // подключается к сокету и шлёт 'A'. stderr → journal (диагностика Wayland).
+    let bin: str = if overlay_bin.len() > 0u64 { overlay_bin } else { overlay_bin_path(self_path) }
+    let cmd: std.sys.Command = std.sys.command(bin)
     // Путь сокета — argv оверлея (уникальность по pid демона).
     std.sys.arg(mut cmd, sock)
     let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null,
         stdout: std.sys.Stream.Null,
-        stderr: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Inherit,
         own_group: true,
         reset_sigpipe: true,
     }
@@ -489,10 +489,10 @@ priv fn ui_spawn_inner(sock: str, snap_state: u8, snap_text: str) -> UiSpawnOutc
     UiSpawnOutcome.Detached { listen_fd: listen_raw }
 }
 
-/// Путь к `deploy/blood-overlay.py` относительно каталога бинарника
-/// (`<dir>/blood_dictation` → `<dir>/deploy/blood-overlay.py`).
-/// Нет '/' (относительный argv) — "deploy/blood-overlay.py" от cwd.
-pub fn overlay_script_path(self_path: str) -> str {
+/// Путь к нативному `blood-overlay` относительно каталога бинарника
+/// (`<dir>/blood_dictation` → `<dir>/deploy/native-osd/blood-overlay`).
+/// Нет '/' (относительный argv) — "./deploy/native-osd/blood-overlay" от cwd.
+pub fn overlay_bin_path(self_path: str) -> str {
     let dir: str = "."
     let idx: Option<u64> = try { Option.Some(std.text.rfind(self_path, "/")?) } catch {
         std.NotFound { .. } => Option.None,
@@ -506,7 +506,7 @@ pub fn overlay_script_path(self_path: str) -> str {
         .None => (),
     }
     let out: str = dir.clone()
-    out.push("/deploy/blood-overlay.py")
+    out.push("/deploy/native-osd/blood-overlay")
     out
 }
 

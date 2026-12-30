@@ -26,4 +26,5 @@ last_verified: 2026-12-27
 | [knowledge/patterns.md](knowledge/patterns.md) | Грабли и обходы (Blood, Hyprland, Wayland) | Правки в этих зонах |
 | [SPEC.md](SPEC.md), [PLAN.md](PLAN.md) | Рабочие артефакты задачи (не редактировать без команды) | Требования и карточки |
 | [tray/](tray/) | Трей на Blood (SNI + dbusmenu, свой D-Bus wire-кодек) | Трей, сборка `blood_tray` |
-| [deploy/](deploy/) | systemd-юниты, OSD-плагин Omarchy shell (`deploy/omarchy-plugin/blood-dictation/`), fallback `blood-overlay.py`, hyprland-бинды | Деплой |
+| [docs/plan-native-osd.md](docs/plan-native-osd.md) | План и ревью нативного OSD вместо Python/GTK4 fallback | Реализация OSD |
+| [deploy/](deploy/) | systemd-юниты, OSD-плагин Omarchy shell (`deploy/omarchy-plugin/blood-dictation/`), нативный fallback `deploy/native-osd/`, hyprland-бинды | Деплой |

@@ -14,7 +14,8 @@
   кликабельный ✕ (отмена без вставки), только текущая фраза курсивом; цвета —
   из темы Omarchy. Живой OSD — резидентный плагин Omarchy shell
   (`deploy/omarchy-plugin/blood-dictation`, Quickshell, без отдельного
-  процесса); fallback — `deploy/blood-overlay.py` (GTK4 + layer-shell).
+  процесса); fallback — нативный `deploy/native-osd/blood-overlay` (C99 +
+  Wayland layer-shell v4, ~52 КБ, PSS ~2–7 МБ).
 - Вставка в исходное окно (`wl-copy` → возврат фокуса Hyprland → `Ctrl+V`),
   текст остаётся в буфере обмена; без целевого окна — копируется только в буфер.
 - Иконка в трее (`StatusNotifierItem`, отдельный бинарник `blood_tray` на Blood, ~2.5 МиБ RSS, без Python) с пунктом «Выйти из приложения».
@@ -41,8 +42,9 @@ GNOME) требует отдельного слоя `FocusGuard` вместо `h
 
 ## Установка из исходников (кратко)
 
-1. Собрать: `export PATH="$HOME/.blood/bin:$PATH"; blood build --release --opt z --lto full -o blood_dictation`
-   и трей `(cd tray && blood build --release --opt z --lto full -o ../blood_tray)`.
+1. Собрать: `export PATH="$HOME/.blood/bin:$PATH"; make -C deploy/native-osd`,
+   `blood build --release --opt z --lto full -o blood_dictation` и трей
+   `(cd tray && blood build --release --opt z --lto full -o ../blood_tray)`.
 2. Скопировать `deploy/blood-dictation.service` и `deploy/blood-dictation-tray.service`
    в `~/.config/systemd/user/`, создать
    `~/.config/systemd/user/blood-dictation.env` (0600) с `GEMINI_API_KEY=...`.
@@ -52,17 +54,18 @@ GNOME) требует отдельного слоя `FocusGuard` вместо `h
    `~/.config/omarchy/plugins/medellin17.blood-dictation` и добавить
    `{"id":"medellin17.blood-dictation"}` в `~/.config/omarchy/shell.json` →
    `"plugins"` (hot-reload). Без плагина демон сам откатывается на
-   `deploy/blood-overlay.py` (GTK4 + layer-shell), правило Hyprland не нужно.
+   `deploy/native-osd/blood-overlay` (нативный layer-shell), правило Hyprland не нужно.
 
 Подробности, диагностика и тестовый микрофон-риг — [OPERATIONS.md](OPERATIONS.md).
 
 ## Проверки
 
 ```bash
+make -C deploy/native-osd check
 blood check && blood lint && blood test && blood build --release --opt z --lto full -o blood_dictation
 ```
 
-Ожидаемо: `check` ok, `lint` exit 0 (7 accepted advice), `test` 69/69 passed.
+Ожидаемо: `osd-test: all passed`, `check` ok, `lint` exit 0 (7 accepted advice), `test` 71/71 passed.
 
 ## Документация
 

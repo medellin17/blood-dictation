@@ -1,6 +1,6 @@
 # Maintainer: medellin17
 pkgname=blood-dictation
-pkgver=0.1.1
+pkgver=0.2.0
 pkgrel=1
 pkgdesc='Voice dictation for Hyprland via Gemini Live (native Blood daemon)'
 arch=('x86_64')
@@ -8,16 +8,18 @@ url='https://github.com/medellin17/blood-dictation'
 license=('MIT')
 depends=(
   'alsa-lib'
-  'gtk4'
-  'gtk4-layer-shell'
+  'cairo'
+  'freetype2'
   'hyprland'
-  'python-gobject'
   'systemd'
+  'ttf-liberation'
+  'wayland'
   'wl-clipboard'
   'wtype'
 )
+makedepends=('base-devel' 'wayland')
 optdepends=(
-  'quickshell: resident OSD panel on Omarchy shell (otherwise GTK4 fallback is used)'
+  'quickshell: resident OSD panel on Omarchy shell (otherwise native layer-shell OSD is used)'
   'pipewire-alsa: ALSA default capture device under PipeWire'
   'pulseaudio-alsa: ALSA default capture device under PulseAudio'
 )
@@ -48,6 +50,8 @@ prepare() {
 build() {
   export PATH="$srcdir/blood-toolchain:$PATH"
   cd "$srcdir/blood-dictation-$_commit"
+  make -C deploy/native-osd
+  make -C deploy/native-osd check
   blood check
   blood lint >/dev/null
   blood test
@@ -60,11 +64,12 @@ package() {
   local _src="$srcdir/blood-dictation-$_commit"
   local _libdir="/usr/lib/blood-dictation"
 
-  # Бинарники и GTK4-fallback OSD лежат рядом: uibridge ищет
-  # <dir>/deploy/blood-overlay.py относительно argv[0] демона.
+  # Бинарники и нативный OSD лежат рядом: uibridge ищет
+  # <dir>/deploy/native-osd/blood-overlay относительно argv[0] демона.
   install -Dm755 "$_src/blood_dictation" "$pkgdir$_libdir/blood_dictation"
   install -Dm755 "$_src/blood_tray" "$pkgdir$_libdir/blood_tray"
-  install -Dm644 "$_src/deploy/blood-overlay.py" "$pkgdir$_libdir/deploy/blood-overlay.py"
+  install -Dm755 "$_src/deploy/native-osd/blood-overlay" \
+    "$pkgdir$_libdir/deploy/native-osd/blood-overlay"
   mkdir -p "$pkgdir/usr/bin"
   ln -s "../lib/blood-dictation/blood_dictation" "$pkgdir/usr/bin/blood_dictation"
   ln -s "../lib/blood-dictation/blood_tray" "$pkgdir/usr/bin/blood_tray"
@@ -117,7 +122,7 @@ Blood dictation установлен. Для запуска:
      /usr/bin/blood_dictation --toggle
      (готовый пример: /usr/share/blood-dictation/hyprland-bind.conf)
 
-OSD: без Omarchy shell работает GTK4 layer-shell fallback. Трей — любой
+OSD: без Omarchy shell работает нативный layer-shell OSD (~2–7 МиБ PSS). Трей — любой
 StatusNotifierItem-хост (например, waybar с модулем tray).
 Требуется Hyprland (Captured/focus через hyprctl) и Wayland; ALSA default
 обычно обеспечивается pipewire-alsa или pulseaudio-alsa.

@@ -626,11 +626,13 @@ Blood requires Clang 16+»). Причина: без компилятора `bloo
 
 ### 9.3 UiBridge / OSD
 
-- OSD-процесс (2026-12-27): `python3 <repo>/deploy/blood-overlay.py <sock>`,
-  запускается из `UiBridge.spawn` (путь — `overlay_script_path(self_path)`),
+- OSD-процесс (2026-12-31): `<repo>/deploy/native-osd/blood-overlay <sock>`,
+  запускается из `UiBridge.spawn` (путь — `overlay_bin_path(self_path)`),
   сокет `$XDG_RUNTIME_DIR/blood-dictation-tui-<pid демона>` (0600),
-  attach-байт `'A'`, attach ленивый (`tick`) ≤ `UI_ATTACH_READ_MS`.
-  Источник: `src/uibridge.blood`, `deploy/blood-overlay.py`.
+  attach-байт `'A'`, attach ленивый (`tick`) ≤ `UI_ATTACH_READ_MS = 500`.
+  До 2026-12-31 fallback был `python3 deploy/blood-overlay.py` (GTK4).
+  Источник: `src/uibridge.blood:444-511`, `deploy/native-osd/osd.c`,
+  `docs/plan-native-osd.md`.
 - Протокол демон→OSD: `'S' state:u8 len:u32le text` (снапшот),
   `'I'/'D'/'E' len:u32le text` (interim/document/error),
   `'L' level:u8` (RMS микрофона 0..255, 2 байта; `pcm_level_rms`:
@@ -638,17 +640,21 @@ Blood requires Clang 16+»). Причина: без компилятора `bloo
   `'C' len:u32le ""` (close). OSD→демон: `'A'`; выход OSD = hangup
   (ранний ack для error-dwell). Источник: `src/uibridge.blood`,
   `src/main.blood`, `src/ui.blood`.
-- Вид оверлея (ПОДТВЕРЖДЕНО живыми скриншотами `grim` 2026-12-27):
-  GTK4 + gtk4-layer-shell (`LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so.0`,
-  `GSK_RENDERER=cairo`), слой `overlay`, якорь снизу по центру, margin 67px,
-  `keyboard_mode = none`, namespace `blood-dictation-overlay`; карточка
-  184px (пилюля) / 216px (работа без текста) / 392px (открытая панель),
-  база 40px, текст-кап 64px, скругления 24/16px; цвета из
+- Вид оверлея (ПОДТВЕРЖДЕНО живыми скриншотами `grim` 2026-12-27 и
+  2026-12-31): канон — `deploy/omarchy-plugin/blood-dictation/Service.qml`;
+  нативный fallback — C99 `libwayland-client` + `zwlr_layer_shell_v1` v4
+  (`set_keyboard_interactivity(NONE)`, слой `overlay`, якорь снизу по центру,
+  margin 67 логических px, `set_buffer_scale(scale)`, namespace
+  `blood-dictation-overlay`), `wl_shm` (memfd, 2 буфера по `release`) +
+  `cairo`/`freetype2` (`ttf-liberation`), карточка 184 / 216 / 392px, база
+  40px, хвост текста ≤110 символов, скругления 24/16px; цвета из
   `~/.local/state/omarchy/current/theme/colors.toml` (фон `#1a1b26`,
-  текст `#a9b1d6`, акцент `#7aa2f7`, рамка `#292e42`, ошибка `#f7768e`).
-  Память процесса оверлея: PSS ~47 МБ / RSS ~110 МБ на время сессии, затем
-  процесс выходит. Источник: `deploy/blood-overlay.py`, замер
-  `/proc/<pid>/smaps_rollup`, `hyprctl layers -j`.
+  текст `#a9b1d6`, акцент `#7aa2f7`, рамка `#292e42`, ошибка `#f7768e`),
+  дефолт Tokyo Night.
+  Память нативного fallback: бинарник 52 КБ, PSS 2.1–7.1 МБ (живой прогон
+  `blood-overlay` без Omarchy: 3.45 МБ) вместо ~47 МБ у прежнего GTK4.
+  Источник: `deploy/native-osd/osd.c`, `deploy/native-osd/frames.c`,
+  `deploy/native-osd/tests.c`, замер `/proc/<pid>/smaps_rollup`, `grim`.
 - Отмена (2026-12-27): клик по ✕ в оверлее (Gtk.GestureClick + hover) шлёт
   `CANCEL_BYTE = 0x02` в основной сокет демона (`$XDG_RUNTIME_DIR/blood-dictation.sock`)
   и получает байт состояния; `daemon_serve_toggle` различает `0x01` (Toggle)
@@ -659,7 +665,7 @@ Blood requires Clang 16+»). Причина: без компилятора `bloo
   (журнал `cancel state=IDLE`, `session end state=IDLE`, буфер не тронут —
   `SENTINEL` остался) и реальный клик через виртуальный указатель по
   layer-surface (оверлей закрылся, журнал `cancel state=IDLE`). Источник:
-  `src/daemon.blood`, `src/main.blood`, `deploy/blood-overlay.py`,
+  `src/daemon.blood`, `src/main.blood`, `deploy/native-osd/osd.c`,
   `src/daemon_tests.blood` (58/58).
 - Legacy TUI (`src/ui.blood --tui`, `foot --app-id=blood-dictation-tui`):
   парсер кадров (вкл. `'L'`), компактный рендер `ui_live_excerpt`; правило
@@ -728,8 +734,9 @@ Blood requires Clang 16+»). Причина: без компилятора `bloo
   («I'm sorry, I can't help you with that.», «…I don't have any previous text
   to work with…») при отсутствии голоса. `live_is_assistant_refusal`
   отсекает такие строки в `interimInputTranscription` и `inputTranscription`;
-  `t.doc` остаётся пустым → `Final("")` → `EmptyTranscript` («пустая
-  расшифровка»), вставки нет. Регресс-тест в `src/live_tests.blood`; живой
+  `t.doc` остаётся пустым → `Final("")` → тихий `UiBridge.close()` без
+  error-пути и без вставки (с 2026-12-31; ранее показывалась «пустая
+  расшифровка»), `DaemonError.EmptyTranscript` сохранён как тип. Регресс-тест в `src/live_tests.blood`; живой
   тест тишины (null sink, 2 с): `deliver` не вызывался, буфер не изменён.
 - Ограничения (честно): фактическая вставка в синтетическое окно `foot`
   проверена только по exit-коду `wtype` (текст в приёмнике не появился —
@@ -763,11 +770,11 @@ Blood requires Clang 16+»). Причина: без компилятора `bloo
   `org.blood.Dictation/org/blood/Dictation`.
 - Сервер может закрыть сессию кодом `1011` (internal error Gemini) — наблюдено
   2026-12-27 11:46:50; это не ошибка клиентского транспорта; демон → IDLE.
-- OSD (2026-12-27): живой рендер перенесён в нативный GTK4 layer-shell
-  оверлей `deploy/blood-overlay.py` в стиле Handy (карточка, точка-пульс,
+- OSD (2026-12-31): нативный C99 layer-shell fallback `deploy/native-osd/blood-overlay`
+  заменил Python/GTK4; канон вида — `Service.qml` (карточка, точка-пульс,
   реактивная волна по RMS, таймер, ✕, текст курсивом с кареткой; цвета из
   темы Omarchy); legacy `foot`-TUI и `ui_live_excerpt` остались для `--tui`.
-  Детали и замеры — §9.3. Источник: `deploy/blood-overlay.py`,
+  Детали и замеры — §9.3. Источник: `deploy/native-osd/osd.c`,
   `src/uibridge.blood`, `src/main.blood`, `src/ui.blood`, `src/ui_tests.blood`.
 
 ### 9.8 Миграция компилятора Blood v0.0.23 → v0.0.25 (2026-12-27)
@@ -825,7 +832,7 @@ Blood requires Clang 16+»). Причина: без компилятора `bloo
   карточки (слой overlay, низ по центру, keyboard none). Демон
   `UiBridge.spawn` сначала подключается к этому сокету и шлёт кадры
   hex-строками построчно (тот же бинарный протокол `S/I/D/E/L/C`), fallback —
-  `deploy/blood-overlay.py`. Живой null-sink + `grim`: отдельных процессов
+  `deploy/native-osd/blood-overlay`. Живой null-sink + `grim`: отдельных процессов
   оверлея нет; `omarchy-shell` +4.1 МиБ PSS на время показа, после скрытия
   ~0; старый Python/GTK4-процесс — пик ~48.7 МиБ на сессию. Источник:
   `src/uibridge.blood`, `deploy/omarchy-plugin/blood-dictation/Service.qml`,

@@ -8,9 +8,9 @@
   `FocusGuard.Hyprland` использует `hyprctl activewindow -j` и
   `hyprctl eval hl.dispatch(hl.dsp.focus(...))` (Hyprland 0.56 Lua);
   вставка — `wl-copy`/`wtype`; захват — ALSA `default`.
-- OSD: резидентный плагин Omarchy shell (`Service.qml`) либо
-  GTK4 layer-shell fallback (`deploy/blood-overlay.py`, Python + PyGObject),
-  который не привязан к Omarchy.
+- OSD: резидентный плагин Omarchy shell (`Service.qml`) либо нативный
+  layer-shell fallback (`deploy/native-osd/blood-overlay`, C99, ~52 КБ,
+  PSS ~2–7 МБ вместо ~47 МБ у прежнего Python/GTK4), не привязан к Omarchy.
 - Трей: `StatusNotifierItem` через D-Bus — любой SNI-хост (Omarchy tray, waybar).
 - Другие Wayland-композиторы и X11 **не поддерживаются без отдельного слоя
   `FocusGuard`** под конкретный композитор.
@@ -18,8 +18,9 @@
 ## Расположение в пакете
 
 Бинарники ставятся в `/usr/lib/blood-dictation/` вместе с
-`deploy/blood-overlay.py` (путь ищется относительно `argv[0]` демона,
-см. `overlay_script_path`), в `/usr/bin/` — симлинки для `--toggle`/`--cancel`.
+`deploy/native-osd/blood-overlay` (путь ищется относительно `argv[0]` демона,
+см. `overlay_bin_path`), в `/usr/bin/` — симлинки для `--toggle`/`--cancel`.
+Рантайм-зависимости OSD: `wayland`, `cairo`, `freetype2`, `ttf-liberation`.
 Юниты в `/usr/lib/systemd/user/` пропатчены под этот путь; `EnvironmentFile`
 допускает отсутствие файла, пока пользователь не вписал `GEMINI_API_KEY`.
 
@@ -40,6 +41,7 @@ SHA-256 по официальному `SHA256SUMS.txt` и собирает об�
 ## Новый релиз
 
 1. Обновить `pkgver` в `PKGBUILD` и прогнать
+   `make -C deploy/native-osd && make -C deploy/native-osd check` и
    `blood check && blood lint && blood test && blood build --release --opt z --lto full -o blood_dictation`.
 2. Закоммитить и запушить `master`, зафиксировать полный SHA коммита в
    `PKGBUILD` (`_commit`) и записать sha256 архива

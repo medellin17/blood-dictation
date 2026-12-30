@@ -284,7 +284,7 @@ test "assistant refusal without voice is not transcribed or pasted" {
     // Живой регресс 2026-12-27: при отсутствии голоса SMART voice-edit
     // кладёт в inputTranscription текст ответа модели, который вставлялся
     // вместо расшифровки. Отказ отсекается и в interim, и в document;
-    // Final остаётся пустым, демон показывает «пустая расшифровка».
+    // Final остаётся пустым, демон тихо закрывается без ошибки.
     assert live_is_assistant_refusal("I'm sorry, I can't help you with that.")
     assert live_is_assistant_refusal("I'm sorry, but I don't have any previous text to work with. Please provide the text you would like me to edit or continue.")
     // Живой случай 2026-12-27: ассистентский ответ на шум/тишину.
