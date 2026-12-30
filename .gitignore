@@ -9,3 +9,9 @@ blood_tray
 # Python (deploy/blood-tray.py)
 __pycache__/
 *.pyc
+
+# makepkg
+/src/
+/pkg/
+*.pkg.tar.zst
+*.srcinfo

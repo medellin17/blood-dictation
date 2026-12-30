@@ -24,13 +24,13 @@ optdepends=(
 # Пин тулчейна Blood из package.blood; бинарники собираются из исходников,
 # для запуска Blood не нужен.
 _blood_ver=0.0.25
-_commit=0000000000000000000000000000000000000000
+_commit=0961fb68df02672e84c2f8ee5a2dcd8d5b9baaba
 source=(
   "$pkgname-$pkgver.tar.gz::https://github.com/medellin17/blood-dictation/archive/$_commit.tar.gz"
   "blood-$_blood_ver-linux-x86_64.tar.gz::https://github.com/anomalyco/blood/releases/download/v$_blood_ver/blood-$_blood_ver-linux-x86_64.tar.gz"
 )
 sha256sums=(
-  'SKIP'
+  'd3e505d84b3bd900d291cddfc436eb1726aa49b6a818ca9043ee1aa280094c56'
   '0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84'
 )
 
@@ -60,6 +60,7 @@ package() {
   install -Dm755 "$_src/blood_dictation" "$pkgdir$_libdir/blood_dictation"
   install -Dm755 "$_src/blood_tray" "$pkgdir$_libdir/blood_tray"
   install -Dm644 "$_src/deploy/blood-overlay.py" "$pkgdir$_libdir/deploy/blood-overlay.py"
+  mkdir -p "$pkgdir/usr/bin"
   ln -s "../lib/blood-dictation/blood_dictation" "$pkgdir/usr/bin/blood_dictation"
   ln -s "../lib/blood-dictation/blood_tray" "$pkgdir/usr/bin/blood_tray"
 
