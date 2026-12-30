@@ -20,6 +20,7 @@ last_verified: 2026-12-27
 | [docs/perf-baseline.md](docs/perf-baseline.md) | Перф-замеры до/после оптимизации | Любая оптимизация скорости |
 | [docs/perf-plan.md](docs/perf-plan.md) | План оптимизации скорости и статус | Продолжение работ по скорости |
 | [docs/handoff.md](docs/handoff.md) | Бриф для чистой сессии/субагента | Передача задачи |
+| [PACKAGING.md](PACKAGING.md) | Arch-пакет, совместимость с дистрибутивами, процедура релиза | Упаковка и релиз |
 | [docs/adr/0001-alsa-and-raw-ws.md](docs/adr/0001-alsa-and-raw-ws.md) | Решение: ALSA FFI + raw WebSocket вместо Python-стека | Почему так устроено |
 | [knowledge/bugs.md](knowledge/bugs.md) | Симптом → корень → фикс (реальные баги) | Диагностика похожих симптомов |
 | [knowledge/patterns.md](knowledge/patterns.md) | Грабли и обходы (Blood, Hyprland, Wayland) | Правки в этих зонах |

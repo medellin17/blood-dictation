@@ -21,7 +21,25 @@
 - Защита от тишины: ответы-отказы ассистента и эмодзи/знаки без букв
   не вставляются.
 
-## Установка (кратко)
+## Установка на Arch (пакет)
+
+Пакет подходит для **любого Arch-производного дистрибутива с Hyprland**
+(Endeavour, CachyOS, Manjaro, Garuda и др.) — Omarchy не обязателен:
+
+```bash
+makepkg -si   # из корня репозитория, PKGBUILD сборка из исходников через Blood 0.0.25
+cp /usr/share/blood-dictation/blood-dictation.env.example ~/.config/systemd/user/blood-dictation.env
+chmod 600 ~/.config/systemd/user/blood-dictation.env   # вписать GEMINI_API_KEY
+systemctl --user daemon-reload && systemctl --user enable --now blood-dictation blood-dictation-tray
+```
+
+Хоткей `CTRL+SPACE` → `/usr/bin/blood_dictation --toggle` (пример —
+`deploy/hyprland-bind.conf`). Без Omarchy shell OSD работает через GTK4
+layer-shell fallback; трей — через любой `StatusNotifierItem`-хост (например,
+waybar с модулем tray). Поддержка других Wayland-композиторов (Sway, Niri,
+GNOME) требует отдельного слоя `FocusGuard` вместо `hyprctl`.
+
+## Установка из исходников (кратко)
 
 1. Собрать: `export PATH="$HOME/.blood/bin:$PATH"; blood build -o blood_dictation`
    и трей `(cd tray && blood build -o ../blood_tray)`.
@@ -44,7 +62,7 @@
 blood check && blood lint && blood test && blood build -o blood_dictation
 ```
 
-Ожидаемо: `check` ok, `lint` exit 0 (7 accepted advice), `test` 58/58 passed.
+Ожидаемо: `check` ok, `lint` exit 0 (7 accepted advice), `test` 69/69 passed.
 
 ## Документация
 

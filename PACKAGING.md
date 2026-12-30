@@ -1,0 +1,46 @@
+# Упаковка и релиз (Arch Linux)
+
+## Совместимость
+
+- `blood_dictation` и `blood_tray` — нативные Linux x86_64 ELF, зависят только
+  от `libasound.so.2` и glibc (проверено `ldd`). Blood нужен только для сборки.
+- Работает на **любом Arch + Hyprland** (Omarchy не обязателен):
+  `FocusGuard.Hyprland` использует `hyprctl activewindow -j` и
+  `hyprctl eval hl.dispatch(hl.dsp.focus(...))` (Hyprland 0.56 Lua);
+  вставка — `wl-copy`/`wtype`; захват — ALSA `default`.
+- OSD: резидентный плагин Omarchy shell (`Service.qml`) либо
+  GTK4 layer-shell fallback (`deploy/blood-overlay.py`, Python + PyGObject),
+  который не привязан к Omarchy.
+- Трей: `StatusNotifierItem` через D-Bus — любой SNI-хост (Omarchy tray, waybar).
+- Другие Wayland-композиторы и X11 **не поддерживаются без отдельного слоя
+  `FocusGuard`** под конкретный композитор.
+
+## Расположение в пакете
+
+Бинарники ставятся в `/usr/lib/blood-dictation/` вместе с
+`deploy/blood-overlay.py` (путь ищется относительно `argv[0]` демона,
+см. `overlay_script_path`), в `/usr/bin/` — симлинки для `--toggle`/`--cancel`.
+Юниты в `/usr/lib/systemd/user/` пропатчены под этот путь; `EnvironmentFile`
+допускает отсутствие файла, пока пользователь не вписал `GEMINI_API_KEY`.
+
+## Сборка пакета
+
+```bash
+makepkg -si
+```
+
+`PKGBUILD` пинит тулчейн Blood `0.0.25` (как `package.blood`), проверяет его
+SHA-256 по официальному `SHA256SUMS.txt` и собирает оба бинарника из
+исходников tag-архива с зафиксированным `_commit`.
+
+## Новый релиз
+
+1. Обновить `pkgver` в `PKGBUILD` и прогнать
+   `blood check && blood lint && blood test && blood build -o blood_dictation`.
+2. Закоммитить и запушить `master`, зафиксировать полный SHA коммита в
+   `PKGBUILD` (`_commit`) и записать sha256 архива
+   `https://github.com/medellin17/blood-dictation/archive/<sha>.tar.gz`
+   в `sha256sums[0]`, снова запушить.
+3. `git tag -a v<pkgver> -m "v<pkgver>" && git push origin v<pkgver>`.
+4. `gh release create v<pkgver> --title "v<pkgver>" --generate-notes PKGBUILD`
+   (исходники GitHub приложит автоматически).
