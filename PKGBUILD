@@ -21,21 +21,20 @@ optdepends=(
   'pipewire-alsa: ALSA default capture device under PipeWire'
   'pulseaudio-alsa: ALSA default capture device under PulseAudio'
 )
-# makepkg по умолчанию берёт ./src как srcdir, что затирает исходники проекта
-# в ./src при сборке прямо из репозитория — выносим во временные каталоги.
-srcdir="$startdir/.makepkg-src"
-pkgdir="$startdir/.makepkg-pkg"
+# Собирать пакет из отдельного каталога (не из корня репозитория), иначе
+# makepkg использует ./src как srcdir и затирает исходники проекта:
+#   mkdir -p /tmp/blood-pkg && cp PKGBUILD /tmp/blood-pkg/ && cd /tmp/blood-pkg && makepkg -si
 
 # Пин тулчейна Blood из package.blood; бинарники собираются из исходников,
 # для запуска Blood не нужен.
 _blood_ver=0.0.25
-_commit=0961fb68df02672e84c2f8ee5a2dcd8d5b9baaba
+_commit=e9803db67bd622b8be97966d9907cd779e176388
 source=(
   "$pkgname-$pkgver.tar.gz::https://github.com/medellin17/blood-dictation/archive/$_commit.tar.gz"
   "blood-$_blood_ver-linux-x86_64.tar.gz::https://github.com/anomalyco/blood/releases/download/v$_blood_ver/blood-$_blood_ver-linux-x86_64.tar.gz"
 )
 sha256sums=(
-  'd3e505d84b3bd900d291cddfc436eb1726aa49b6a818ca9043ee1aa280094c56'
+  '3d77049694ac8534ed5e899a2ef7df06d320da019d12d1315b5d8f8f5550e846'
   '0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84'
 )
 

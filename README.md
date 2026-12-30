@@ -27,7 +27,7 @@
 (Endeavour, CachyOS, Manjaro, Garuda и др.) — Omarchy не обязателен:
 
 ```bash
-makepkg -si   # из корня репозитория, PKGBUILD сборка из исходников через Blood 0.0.25
+mkdir -p /tmp/blood-pkg && cp PKGBUILD /tmp/blood-pkg/ && cd /tmp/blood-pkg && makepkg -si
 cp /usr/share/blood-dictation/blood-dictation.env.example ~/.config/systemd/user/blood-dictation.env
 chmod 600 ~/.config/systemd/user/blood-dictation.env   # вписать GEMINI_API_KEY
 systemctl --user daemon-reload && systemctl --user enable --now blood-dictation blood-dictation-tray
