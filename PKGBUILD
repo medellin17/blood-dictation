@@ -30,13 +30,13 @@ optdepends=(
 # Пин тулчейна Blood из package.blood; бинарники собираются из исходников,
 # для запуска Blood не нужен.
 _blood_ver=0.0.25
-_commit=e9803db67bd622b8be97966d9907cd779e176388
+_commit=5df438be0860f9dc387d94f33a46c8aef5b93dbe
 source=(
   "$pkgname-$pkgver.tar.gz::https://github.com/medellin17/blood-dictation/archive/$_commit.tar.gz"
   "blood-$_blood_ver-linux-x86_64.tar.gz::https://github.com/anomalyco/blood/releases/download/v$_blood_ver/blood-$_blood_ver-linux-x86_64.tar.gz"
 )
 sha256sums=(
-  '3d77049694ac8534ed5e899a2ef7df06d320da019d12d1315b5d8f8f5550e846'
+  '434abf5f5101e5e707d43063b4e42926adf7e2b7198c8893e80a575da12b548b'
   '0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84'
 )
 
