@@ -31,12 +31,16 @@ makepkg -si
 
 `PKGBUILD` пинит тулчейн Blood `0.0.25` (как `package.blood`), проверяет его
 SHA-256 по официальному `SHA256SUMS.txt` и собирает оба бинарника из
-исходников tag-архива с зафиксированным `_commit`.
+исходников архива с зафиксированным `_commit` флагами
+`--release --opt z --lto full` (плотная сборка: 1.24 МБ / 1.19 МБ сжатия
+вместо 2.19 МБ, PSS демона 4.13 МБ вместо 4.96 МБ). `srcdir`/`pkgdir`
+вынесены в `.makepkg-src`/`.makepkg-pkg`, чтобы `makepkg` из корня репозитория
+не затирал исходники в `./src`.
 
 ## Новый релиз
 
 1. Обновить `pkgver` в `PKGBUILD` и прогнать
-   `blood check && blood lint && blood test && blood build -o blood_dictation`.
+   `blood check && blood lint && blood test && blood build --release --opt z --lto full -o blood_dictation`.
 2. Закоммитить и запушить `master`, зафиксировать полный SHA коммита в
    `PKGBUILD` (`_commit`) и записать sha256 архива
    `https://github.com/medellin17/blood-dictation/archive/<sha>.tar.gz`

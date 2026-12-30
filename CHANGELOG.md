@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026-12-30 — v0.1.1: плотная сборка (размер и RAM)
+
+- Оба бинарника собираются с `--release --opt z --lto full` (PKGBUILD и локальные
+  команды в доках): `blood_dictation` 2.19 → 1.24 МБ (−43%), `blood_tray`
+  475 → 291 КБ (−39%), RSS/PSS демона 8.7/4.96 → 7.3/4.13 МБ (−16/−17%),
+  `VmData` 38 → 11 МБ. Поведение и hot-path не меняются.
+- `PKGBUILD`: `srcdir`/`pkgdir` перенесены в `.makepkg-src`/`.makepkg-pkg`,
+  чтобы `makepkg` из корня репозитория не затирал `./src`.
+- `blood check` ok, `blood lint` 7 advice, `blood test` 69/69, `makepkg` ok.
+
+## 2026-12-30 — v0.1.0: авто-retry ConnectTimeout и Arch-пакет
+
+- Один авто-retry при `таймаут подключения` на свежем сокете; TCP connect
+  ограничен 3 с, TLS handshake — 5 с; прогрев warm после ошибки отложен на 60 с,
+  чтобы залипший маршрут через `tun0` не блокировал приём `CTRL+SPACE`.
+- Добавлены `PKGBUILD`, `PACKAGING.md`, раздел Arch-установки в `README.md`;
+  пакет подходит для любого Arch + Hyprland (без Omarchy).
+
 ## 2026-12-29 — реплей записанного PCM при 1011 high demand
 
 - Причина частых `1011` подтверждена из `reason=`: `This model is currently

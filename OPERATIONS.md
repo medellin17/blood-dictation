@@ -11,8 +11,8 @@ last_verified: 2026-12-27
 ```bash
 export PATH="$HOME/.blood/bin:$PATH"
 cd /mnt/disk-e/vibecoding/Projects/blood-dictation
-blood check && blood lint && blood test && blood build -o blood_dictation
-(cd tray && blood check && blood test && blood build -o ../blood_tray)
+blood check && blood lint && blood test && blood build --release --opt z --lto full -o blood_dictation
+(cd tray && blood check && blood test && blood build --release --opt z --lto full -o ../blood_tray)
 ```
 
 Ожидаемо: `check` ок, `lint` exit 0 (7 принятых advice), `test` 69/69 passed,

@@ -1,6 +1,6 @@
 # Maintainer: medellin17
 pkgname=blood-dictation
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc='Voice dictation for Hyprland via Gemini Live (native Blood daemon)'
 arch=('x86_64')
@@ -21,6 +21,11 @@ optdepends=(
   'pipewire-alsa: ALSA default capture device under PipeWire'
   'pulseaudio-alsa: ALSA default capture device under PulseAudio'
 )
+# makepkg по умолчанию берёт ./src как srcdir, что затирает исходники проекта
+# в ./src при сборке прямо из репозитория — выносим во временные каталоги.
+srcdir="$startdir/.makepkg-src"
+pkgdir="$startdir/.makepkg-pkg"
+
 # Пин тулчейна Blood из package.blood; бинарники собираются из исходников,
 # для запуска Blood не нужен.
 _blood_ver=0.0.25
@@ -47,8 +52,9 @@ build() {
   blood check
   blood lint >/dev/null
   blood test
-  blood build -o blood_dictation
-  (cd tray && blood build -o ../blood_tray)
+  # Плотная сборка: −43% размера и −17% PSS относительно default-сборки.
+  blood build --release --opt z --lto full -o blood_dictation
+  (cd tray && blood build --release --opt z --lto full -o ../blood_tray)
 }
 
 package() {

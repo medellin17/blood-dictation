@@ -18,7 +18,7 @@ Git-репозиторий (ветка `master`); `blood_dictation` и `*.env` �
 Commit/push — только по явной команде пользователя.
 
 ```bash
-blood check && blood lint && blood test && blood build -o blood_dictation
+blood check && blood lint && blood test && blood build --release --opt z --lto full -o blood_dictation
 systemctl --user is-active blood-dictation blood-dictation-tray
 journalctl --user -u blood-dictation --no-pager
 ```
@@ -45,7 +45,7 @@ journalctl --user -u blood-dictation --no-pager
   `~/.config/omarchy/shell.json`. `deploy/blood-overlay.py` — fallback OSD
   (GTK4 + layer-shell); `src/ui.blood` — legacy TUI (`--tui`) и парсер кадров.
 - `tray/` — трей на Blood (`tray/src/main.blood`, `tray/src/dbus.blood` — свой
-  минимальный D-Bus wire-кодек; сборка `cd tray && blood build -o ../blood_tray`,
+  минимальный D-Bus wire-кодек; сборка `cd tray && blood build --release --opt z --lto full -o ../blood_tray`,
   тесты 4/4); `deploy/blood-dictation-tray.service` запускает `blood_tray`.
   `deploy/blood-tray.py` — legacy python-dbus helper (не используется).
 - `deploy/` — systemd-юниты демона и трея, оверлей (`blood-overlay.py`,

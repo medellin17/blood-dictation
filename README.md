@@ -41,8 +41,8 @@ GNOME) требует отдельного слоя `FocusGuard` вместо `h
 
 ## Установка из исходников (кратко)
 
-1. Собрать: `export PATH="$HOME/.blood/bin:$PATH"; blood build -o blood_dictation`
-   и трей `(cd tray && blood build -o ../blood_tray)`.
+1. Собрать: `export PATH="$HOME/.blood/bin:$PATH"; blood build --release --opt z --lto full -o blood_dictation`
+   и трей `(cd tray && blood build --release --opt z --lto full -o ../blood_tray)`.
 2. Скопировать `deploy/blood-dictation.service` и `deploy/blood-dictation-tray.service`
    в `~/.config/systemd/user/`, создать
    `~/.config/systemd/user/blood-dictation.env` (0600) с `GEMINI_API_KEY=...`.
@@ -59,7 +59,7 @@ GNOME) требует отдельного слоя `FocusGuard` вместо `h
 ## Проверки
 
 ```bash
-blood check && blood lint && blood test && blood build -o blood_dictation
+blood check && blood lint && blood test && blood build --release --opt z --lto full -o blood_dictation
 ```
 
 Ожидаемо: `check` ok, `lint` exit 0 (7 accepted advice), `test` 69/69 passed.
