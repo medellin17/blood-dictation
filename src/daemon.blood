@@ -115,8 +115,9 @@ pub enum RetryDecision {
 }
 
 /// Allowlist transient-ошибок CONNECTING: 1007 (живой кейс 29.12), 1011,
-/// 1015, обрыв/ошибка транспорта. 1008 (ключ/квота/inactivity), 1000/1002/
-/// 1005, MalformedServer, ConnectTimeout и ошибки микрофона не ретраятся.
+/// 1015, обрыв/ошибка транспорта и ConnectTimeout (новая попытка на свежем
+/// сокете). 1008 (ключ/квота/inactivity), 1000/1002/1005, MalformedServer
+/// и ошибки микрофона не ретраятся.
 pub fn daemon_retry_decision(err: DaemonError, retries_left: u64) -> RetryDecision {
     if retries_left == 0u64 { return .Fail }
     return match err {
@@ -125,6 +126,7 @@ pub fn daemon_retry_decision(err: DaemonError, retries_left: u64) -> RetryDecisi
         },
         .Disconnected => .Retry,
         .Transport => .Retry,
+        .ConnectTimeout => .Retry,
         _ => .Fail,
     }
 }
@@ -268,6 +270,8 @@ pub struct Daemon {
     priv retries_left: u64,
     /// Счётчик запросов на перезапуск попытки (Toggle/Retry в CONNECTING).
     priv restart_gen: u64,
+    /// Завершилась ли последняя сессия ошибкой (отложенный прогрев warm).
+    priv errored: bool,
 }
 
 /// Новый демон в IDLE. `autostop_limit` — инъектируемый потолок байт.
@@ -282,6 +286,7 @@ pub fn daemon_new(key: str, mode: str, autostop_limit: u64) -> Daemon {
         connect_deadline_ns: 0,
         retries_left: 0,
         restart_gen: 0,
+        errored: false,
     }
 }
 
@@ -307,6 +312,9 @@ pub fn daemon_restart_gen(d: Daemon) -> u64 { d.restart_gen }
 
 /// Остаток авто-retry (диагностика/тесты).
 pub fn daemon_retries_left(d: Daemon) -> u64 { d.retries_left }
+
+/// Признак ошибочного завершения последней сессии (для отложенного warm).
+pub fn daemon_session_errored(d: Daemon) -> bool { d.errored }
 
 /// Автостоп: в RECORDING и отправлено байт ≥ инъектируемого лимита
 /// (PLAN строки 97-99: лимит по отправленным байтам, не по wall-clock).
@@ -349,6 +357,11 @@ pub fn daemon_handle(mut d: Daemon, event: DaemonEvent)
         .Recording => daemon_recording_effects(mut d, event),
         .Finalizing => daemon_finalizing_effects(mut d, event),
     }
+    // Терминальный уход в IDLE, кроме штатного финала/отмены, — ошибка сессии;
+    // демон отложит прогрев warm, чтобы не блокировать следующий toggle.
+    if !(cur is .Idle) && daemon_state(d) is .Idle && !(event is .Final(_)) && !(event is .Cancel) {
+        d.errored = true
+    }
 }
 
 /// IDLE: toggle с ключа — захват целевого окна, spawn TUI, открытие микрофона
@@ -359,8 +372,10 @@ priv fn daemon_idle_effects(mut d: Daemon, event: DaemonEvent)
     let cur: DaemonState = d.state
     let next: DaemonState = daemon_next(cur, event)
     if event is .Toggle {
-        // Новая сессия из IDLE: восстановить лимит авто-retry.
+        // Новая сессия из IDLE: восстановить лимит авто-retry и сбросить
+        // признак ошибки предыдущей сессии.
         d.retries_left = MAX_CONNECT_RETRIES
+        d.errored = false
         // 1. Микрофон — ПЕРВЫМ: cap-буфер начинает копить пре-ролл до сети/TUI
         //    (PLAN line 66); ничто синхронное не должно задерживать захват.
         let merr: Option<MicError> = try { MicSource.open(mut d.mic)?; Option.None } catch {

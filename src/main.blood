@@ -22,6 +22,15 @@ priv const WARM_REFRESH_NS: u64 = 45_000_000_000
 /// toggle не ждёт блокирующего DNS/TCP/TLS в главном цикле.
 priv const IDLE_WARM_DELAY_NS: u64 = 300_000_000
 
+/// После ошибки прогрев откладывается: демон должен сразу вернуться к poll-циклу
+/// и принимать повторный toggle, а не блокироваться на установке тёплого сокета.
+priv const ERROR_WARM_DELAY_NS: u64 = 60_000_000_000
+
+/// Ограничение блокирующей установки транспорта (TCP connect + TLS handshake):
+/// залипший маршрут не должен морозить однопоточный poll-цикл на минуты.
+priv const ESTABLISH_TCP_TIMEOUT_S: i64 = 3
+priv const ESTABLISH_DEADLINE_MS: u64 = 5_000
+
 /// Окно ожидания WS-пробы. fd сокета НЕ в poll-цикле демона (http.Socket
 /// владеет собственным poller'ом), поэтому проба — единственный способ
 /// забрать пришедшие данные; дедлайн `now` истечает до того, как socket_fill
@@ -266,7 +275,12 @@ priv fn daemon_main()
                             let ws: Option<http.Socket> = move warm
                             warm = Option.None
                             let se: SessionEnd = daemon_session(mut d, listen_raw, watch, t_toggle, key, move ws)?
-                            warm_next_ns = std.sys.Clock.now() + IDLE_WARM_DELAY_NS
+                            let warm_delay: u64 = if daemon_session_errored(d) {
+                                ERROR_WARM_DELAY_NS
+                            } else {
+                                IDLE_WARM_DELAY_NS
+                            }
+                            warm_next_ns = std.sys.Clock.now() + warm_delay
                             if se is .Signaled { quit = true }
                         }
                         daemon_reap_children()
@@ -441,7 +455,7 @@ priv fn daemon_establish(emit_perf: bool) -> http.Socket
     let seed: [u8; 32] = [0u8; 32]
     for i in 0u64..32u64 { seed[i] = seed_raw[i] }
     let cfg: tls.ClientConfig = tls.ClientConfig { server_name: name, roots: roots }
-    let fd: std.os.Fd = std.sys.Net.connect(addr, Option.None)?
+    let fd: std.os.Fd = std.sys.Net.connect(addr, Option.Some(std.os.Timespec { sec: ESTABLISH_TCP_TIMEOUT_S, nsec: 0 }))?
     let t_tcp: u64 = std.sys.Clock.now()
     if emit_perf { daemon_log("perf stage=est_tcp dt_ms=${(t_tcp - t_trust) / 1_000_000}") }
     // Socket.handshake требует non-blocking fd (pkg/http/h1/socket.blood).
@@ -455,8 +469,8 @@ priv fn daemon_establish(emit_perf: bool) -> http.Socket
     let now_wall: std.time.Timestamp = std.sys.Clock.wall()
     let now_ms: u64 = std.sys.Clock.now() / 1_000_000
     // Handshake.client потребляет fd на всех ветках.
-    let hs: tls.io.Handshake = tls.io.Handshake.client(cfg, fd, seed, now_wall, now_ms, 10_000)
-    let tls_deadline: u64 = std.sys.Clock.now() + 15_000_000_000
+    let hs: tls.io.Handshake = tls.io.Handshake.client(cfg, fd, seed, now_wall, now_ms, ESTABLISH_DEADLINE_MS)
+    let tls_deadline: u64 = std.sys.Clock.now() + ESTABLISH_DEADLINE_MS * 1_000_000
     let sock: http.Socket = try { http.Socket.handshake(hs, tls_deadline)? } catch {
         _ => fail std.sys.io(std.sys.IoKind.Invalid, "")
     }
@@ -955,6 +969,16 @@ priv fn daemon_session_attempt(mut d: Daemon, listen_raw: i32, watch: std.sys.Si
         if daemon_state(d) is .Connecting {
             let cd: u64 = daemon_connect_deadline(d)
             if cd > 0 && std.sys.Clock.now() >= cd {
+                if daemon_retry_decision(DaemonError.ConnectTimeout, daemon_retries_left(d)) is .Retry {
+                    let g0: u64 = daemon_restart_gen(d)
+                    daemon_handle(mut d, .RetryableFailure(DaemonError.ConnectTimeout))
+                    if daemon_restart_gen(d) != g0 {
+                        daemon_log("event=retry trigger=connect_timeout attempt=1")
+                        result = AttemptEnd.Restart
+                        quit = true
+                        break
+                    }
+                }
                 daemon_handle(mut d, .ConnectTimeout)
                 daemon_log("event=error ${daemon_error_message(DaemonError.ConnectTimeout)}")
                 if daemon_state(d) is .Idle { quit = true }

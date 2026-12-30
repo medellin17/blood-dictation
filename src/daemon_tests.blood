@@ -40,9 +40,10 @@ test "retry decision: allowlist transient errors only with retries left" {
     assert daemon_retry_decision(.Closed { code: 1000 }, 1) is .Fail
     assert daemon_retry_decision(.Closed { code: 1005 }, 1) is .Fail
     assert daemon_retry_decision(.MalformedServer, 1) is .Fail
-    assert daemon_retry_decision(.ConnectTimeout, 1) is .Fail
+    assert daemon_retry_decision(.ConnectTimeout, 1) is .Retry
     assert daemon_retry_decision(.NoDevice, 1) is .Fail
     assert daemon_retry_decision(.Closed { code: 1007 }, 0) is .Fail
+    assert daemon_retry_decision(.ConnectTimeout, 0) is .Fail
 }
 
 test "recording: toggle and limit finalize, error idles, data stays" {
@@ -311,6 +312,40 @@ test "handle: toggle without key — mic not opened, error to TUI, stays IDLE" {
     assert errors == 1
     assert last_err == "GEMINI_API_KEY не задан"
     assert opens == 0
+}
+
+test "handle: connect timeout marks session errored, next toggle clears it" {
+    let ust = std.sync.Shared.new_mutex<UiFakeState>(UiFakeState {})
+    let uh = ust.share()
+    let fst = std.sync.Shared.new_mutex<FocusFakeState>(FocusFakeState {})
+    let fh = fst.share()
+    let pst = std.sync.Shared.new_mutex<PcmFakeState>(PcmFakeState {})
+    let ph = pst.share()
+    let sst = std.sync.Shared.new_mutex<SinkFakeState>(SinkFakeState {})
+    let sh = sst.share()
+    defer std.sync.Shared.release_mutex<UiFakeState>(move ust)
+    defer std.sync.Shared.release_mutex<FocusFakeState>(move fst)
+    defer std.sync.Shared.release_mutex<PcmFakeState>(move pst)
+    defer std.sync.Shared.release_mutex<SinkFakeState>(move sst)
+    provide {
+        UiFixture(move uh),
+        FocusFixture(move fh),
+        PcmFixture(move ph),
+        SinkFixture(move sh),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Fixed,
+    } {
+        let d = daemon_new("test-key", "SMART", SESSION_PCM_BYTES)
+        assert !daemon_session_errored(d)
+        daemon_handle(mut d, .Toggle)
+        assert daemon_state(d) is .Connecting
+        daemon_handle(mut d, .ConnectTimeout)
+        assert daemon_state(d) is .Idle
+        assert daemon_session_errored(d)
+        daemon_handle(mut d, .Toggle)
+        assert daemon_state(d) is .Connecting
+        assert !daemon_session_errored(d)
+    }
 }
 
 test "handle: toggle with key — capture target, spawn, open mic, start session" {

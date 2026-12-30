@@ -23,7 +23,7 @@ systemctl --user is-active blood-dictation blood-dictation-tray
 journalctl --user -u blood-dictation --no-pager
 ```
 
-`blood lint` выходит 0 при 7 принятых advice; `blood test` — 58/58 passed.
+`blood lint` выходит 0 при 7 принятых advice; `blood test` — 69/69 passed.
 
 ## Состав
 

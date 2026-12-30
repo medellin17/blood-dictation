@@ -15,7 +15,7 @@ blood check && blood lint && blood test && blood build -o blood_dictation
 (cd tray && blood check && blood test && blood build -o ../blood_tray)
 ```
 
-Ожидаемо: `check` ок, `lint` exit 0 (7 принятых advice), `test` 58/58 passed,
+Ожидаемо: `check` ок, `lint` exit 0 (7 принятых advice), `test` 69/69 passed,
 `build` создаёт `blood_dictation` (исключён в `.gitignore`). Blood — `v0.0.25`
 (пин `toolchain: "0.0.25"` в `package.blood`; глобальный `~/.blood/default`
 тоже `v0.0.25`, тулчейн `0.0.23` удалён), зависимости `http`, `tui`, `audio`
@@ -90,6 +90,7 @@ ls -la /run/user/1000/blood-dictation-osd.sock   # сокет резидентн
   captured=<байт>`, `session end ... dropped=... mic_chunks=...`.
 
 Типовые проблемы:
+- **`таймаут подключения`** — Gemini не прислал `setupComplete` за 10 с (`CONNECT_TIMEOUT_S`). Один авто-retry поднимает свежий транспорт (`event=retry trigger=connect_timeout attempt=1`); при повторном таймауте сессия терминальна. Установка транспорта ограничена TCP connect 3 с + TLS handshake 5 с, а прогрев warm после ошибки отложен на 60 с, чтобы залипший маршрут через `tun0` не блокировал приём повторного `CTRL+SPACE`.
 - **`WebSocket закрыт кодом 1011`** — сервер Gemini закрыл сессию (internal
   error / лимит, `429/5xx`), не наш транспорт; в журнале пишется
   санитизированный `reason=...` (типично `This model is currently experiencing
