@@ -68,6 +68,28 @@ test "is_replayable_close: 1011 and high demand only" {
     assert !is_replayable_close(.Transport, "")
 }
 
+test "daemon_replay_needed: FINALIZING with recognized text skips replay" {
+    let demand: str = "This model is currently experiencing high demand."
+    let err: DaemonError = .Closed { code: 1011 }
+    let d1 = daemon_new("k", "SMART", SESSION_PCM_BYTES)
+    d1.state = .Finalizing
+    d1.live.last_interim = "вся фраза из превью"
+    assert !daemon_replay_needed(d1, err, demand, 4096u64, false)
+    let d2 = daemon_new("k", "SMART", SESSION_PCM_BYTES)
+    d2.state = .Finalizing
+    d2.live.doc = "готовый текст"
+    assert !daemon_replay_needed(d2, err, demand, 4096u64, false)
+    // без текста — реплей нужен
+    let d3 = daemon_new("k", "SMART", SESSION_PCM_BYTES)
+    d3.state = .Finalizing
+    assert daemon_replay_needed(d3, err, demand, 4096u64, false)
+    // в RECORDING при наличии превью реплей сохраняется (фраза ещё идёт)
+    let d4 = daemon_new("k", "SMART", SESSION_PCM_BYTES)
+    d4.state = .Recording
+    d4.live.last_interim = "часть фразы"
+    assert daemon_replay_needed(d4, err, demand, 4096u64, false)
+}
+
 test "overlay_bin_path resolves native OSD next to binary" {
     assert overlay_bin_path("/opt/blood/blood_dictation") == "/opt/blood/deploy/native-osd/blood-overlay"
     assert overlay_bin_path("/usr/lib/blood-dictation/blood_dictation") == "/usr/lib/blood-dictation/deploy/native-osd/blood-overlay"

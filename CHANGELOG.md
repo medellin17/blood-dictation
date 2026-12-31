@@ -1,5 +1,26 @@
 # Changelog
 
+## 2026-12-31 — мгновенная вставка превью при 1011 на стопе
+
+- Причина инцидента 16:37–16:41 (большая диктовка 2 м 16 с): `1011 high
+  demand` от Gemini пришёл на стопе до `turnComplete`; демон выбрасывал
+  принятый interim-предпросмотр и переотправлял всё записанное аудио со
+  скоростью 2.5× (~54 с) при закрытом OSD и пустом буфере, поэтому второй
+  `CTRL+SPACE` выглядел как «вставил только со второго раза».
+- `LiveTranscriber`: сохранение последнего принятого interim (`preview()`)
+  после тех же фильтров отказов/не-речи; сброс на `start`/`restart`.
+- `daemon_fallback_text`: на `FinalizeTimeout` и обрыве WS в `FINALIZING`
+  вставляется `doc`, а при его отсутствии — последний `preview`.
+  `daemon_replay_needed` не запускает PCM-реплей на стопе, если текст уже
+  распознан; в `RECORDING` реплей сохранён. Повторная WS-проба после
+  `Replay`/`Restart` убрана (двойной `event=replay` в журнале).
+- `daemon_begin_replay`: если реплей всё же нужен, OSD переоткрывается в
+  состоянии `FINALIZING` (спиннер «Расшифровка…») вместо тихого ожидания.
+- Проверки: `blood check` ok, `blood lint` 7 advice, `blood test` 76/76,
+  сборка `--release --opt z --lto full`, сервис перезапущен, живой
+  toggle→cancel (`ready` 424 мс). Источник: journal 31.12 16:37:53–16:41:04,
+  `docs/wire-contract.md` §9.9, `knowledge/bugs.md`.
+
 ## 2026-12-31 — v0.2.0: нативный OSD вместо Python/GTK4
 
 - Вместо `python3 deploy/blood-overlay.py` (PSS ~47 МБ на сессию) работает

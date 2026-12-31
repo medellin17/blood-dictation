@@ -35,10 +35,12 @@ CTRL+SPACE → --toggle → Unix-сокет → Daemon.handle(.Toggle)
 → Ready (setupComplete) → Recording → activityStart → pre-roll → PCM 3200 B
 → повторный CTRL+SPACE → Finalizing (перезахват target — текущее окно,
   activityEnd, мик. закрыт, OSD закрыт сразу)
-→ Final (или обрыв WS до turnComplete → последний inputTranscription)
+→ Final (или обрыв WS до turnComplete → `daemon_fallback_text`:
+   inputTranscription, иначе последний interim-предпросмотр)
   → Sink.deliver (wl-copy → проверка → focus → wtype Ctrl+V) → Idle
-  └─ transient 1011 + записанный PCM → Replay: свежая Live-сессия,
-     реплей сохранённых кусков → activityEnd → Final → Sink.deliver
+  └─ transient 1011 + записанный PCM без распознанного текста → Replay:
+     OSD «Расшифровка…», свежая Live-сессия, реплей сохранённых кусков
+     → activityEnd → Final → Sink.deliver
 ```
 
 ## Компоненты и границы (seam'ы)
@@ -99,12 +101,17 @@ CTRL+SPACE → --toggle → Unix-сокет → Daemon.handle(.Toggle)
   Целевое окно фиксируется на старте и перезахватывается на toggle-стопе в
   `RECORDING` (`FocusGuard.capture_target`): переключение в другое окно во
   время диктовки вставляет текст в окно, где нажат стоп, а не в окно старта.
-  Если сервер закрыл WS в `RECORDING`/`FINALIZING` до `turnComplete` (например,
-  `1011 high demand`), записанный во время сессии PCM (bounded 200 с, 6.4 МиБ
-  в `daemon_session`) отправляется в свежую Live-сессию реплеем (2.5×,
-  один раз на сессию, `DaemonEvent.Replay`), и финал вставляется в то же окно;
-  при отказе реплея или без PCM — последний `inputTranscription` как при
-  `FinalizeTimeout`, иначе error-путь без вставки.
+  Если сервер закрыл WS до `turnComplete` (например, `1011 high demand`),
+  в `FINALIZING` вставляется `daemon_fallback_text`: последний
+  `inputTranscription`, а при его отсутствии — последний принятый
+  interim-предпросмотр (`LiveTranscriber.preview`, после фильтров отказов и
+  не-речи), как при `FinalizeTimeout`. Реплей PCM (bounded 200 с, 6.4 МиБ в
+  `daemon_session`) запускается только если текста нет либо обрыв случился в
+  `RECORDING`: `daemon_replay_needed` решает по состоянию и наличию текста,
+  `daemon_begin_replay` переоткрывает OSD в `FINALIZING` («Расшифровка…»),
+  реплей идёт со скоростью 2.5× один раз на сессию (`DaemonEvent.Replay`);
+  при отказе реплея или без PCM — тот же fallback-текст, иначе error-путь
+  без вставки.
 - **Ошибка после stop видна в OSD:** `UiBridge.close()` на stop закрывает OSD
   и помечает состояние `dead`; при ошибке финализации `UiBridge.error()`
   переоткрывает OSD (`ui_open_session`: резидентный либо нативный fallback), показывает кадр `'E'`

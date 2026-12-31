@@ -237,6 +237,26 @@ test "success: Ready, audio, interim, document, finish, final" {
     }
 }
 
+test "preview keeps last accepted interim, ignores refusal/non-speech, resets on restart" {
+    provide { std.sys.Random.Fixed } {
+        let t = LiveTranscriber.new("k", "SMART")
+        test_reach_recording(mut t)?
+        assert t.preview() == ""
+        t.feed(server_text_frame("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"первая фраза\"}}}"))?
+        assert t.preview() == "первая фраза"
+        t.feed(server_text_frame("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"вторая фраза\"}}}"))?
+        assert t.preview() == "вторая фраза"
+        // interim не становится финальным текстом сессии
+        assert t.text() == ""
+        // отказ ассистента и не-речь не затирают принятый предпросмотр
+        t.feed(server_text_frame("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"I'm sorry, I can't help you with that.\"}}}"))?
+        t.feed(server_text_frame("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"👁\"}}}"))?
+        assert t.preview() == "вторая фраза"
+        let _ = t.restart()
+        assert t.preview() == ""
+    }
+}
+
 test "SMART replaces the session text, VERBATIM concatenates, null becomes empty" {
     provide { std.sys.Random.Fixed } {
         let t = LiveTranscriber.new("k", "SMART")

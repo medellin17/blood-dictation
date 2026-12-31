@@ -76,12 +76,23 @@ priv fn is_replayable_close(err: DaemonError, reason: str) -> bool {
     }
 }
 
+/// Чистое решение: нужен ли реплей PCM после transient-закрытия.
+/// На стопе (FINALIZING) при уже распознанном тексте (doc либо последний
+/// interim) реплей не нужен: `.Failed` доставит этот текст сразу, без
+/// повторной пересылки минут аудио. В RECORDING реплей сохраняется — фраза
+/// ещё может продолжаться.
+pub fn daemon_replay_needed(d: Daemon, err: DaemonError, reason: str, capture_len: u64, replayed: bool) -> bool {
+    if replayed || capture_len == 0u64 { return false }
+    if !is_replayable_close(err, reason) { return false }
+    if daemon_state(d) is .Finalizing && daemon_fallback_text(d).len() > 0u64 { return false }
+    true
+}
+
 /// При 1011 и непустом буфере закрыть микрофон без error-dwell и без
 /// `.Failed`: вызывающий вернёт `AttemptEnd.Replay` и поднимет свежую сессию.
 priv fn daemon_replay_on_close(mut d: Daemon, err: DaemonError, reason: str, capture_len: u64, replayed: bool) -> bool
     needs { PcmDevice } {
-    if replayed || capture_len == 0u64 { return false }
-    if !is_replayable_close(err, reason) { return false }
+    if !daemon_replay_needed(d, err, reason, capture_len, replayed) { return false }
     let _cl: bool = daemon_close_mic(mut d)
     true
 }
@@ -774,6 +785,9 @@ priv fn daemon_session_attempt(mut d: Daemon, listen_raw: i32, watch: std.sys.Si
             }
             i += 1
         }
+        // Сигнал/реплей/перезапуск уже закрыли попытку: не делать лишнюю
+        // WS-пробу (иначе close-кадр 1011 обрабатывается второй раз).
+        if quit { break }
         // Реплей: отдаём записанный PCM с пайсингом, затем activityEnd.
         if source is .Replay {
             let .Replay { offset, next_ns } = source else { break }

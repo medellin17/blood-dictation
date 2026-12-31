@@ -2,6 +2,30 @@
 
 append-only; новые записи сверху. Дата, источник (`файл:строка`/journal/живой тест).
 
+## 2026-12-31 — длинная диктовка вставилась только со второго CTRL+SPACE
+- Симптом: надиктован большой текст, превью показывало всю фразу, стоп →
+  вставки нет, буфер обмена пуст; повторный CTRL+SPACE вставляет текст.
+- Корень: на стопе `16:40:09` Gemini закрыл WS `1011 high demand` до
+  `turnComplete` (`16:40:10`); `inputTranscription` не пришёл, а
+  `interimInputTranscription` в демоне не сохранялся. `daemon_replay_on_close`
+  запустил реплей 4 348 800 байт (136 с аудио) со скоростью 2.5× ≈ 54 с с
+  закрытым OSD (`UiBridge.close()` на стопе и в `daemon_begin_replay`) и
+  нетронутым буфером. Повторный CTRL+SPACE в `16:41:03` попал в `RECORDING`
+  реплея, форсировал `activityEnd` → `Final` → вставка в `16:41:04`
+  (хвост реплея ~1,5 с мог не доиграть).
+- Альтернатива, отвергнутая как основная: потеря самого toggle или сбой
+  `wl-copy` — опровергнута журналом (`toggle state=FINALIZING` в 16:40:09,
+  `deliver clipboard_owned=true` в 16:41:04). Другая реальная причина
+  молчаливой потери текста — `Final("")` при пустой `inputTranscription`
+  (`15:20:22`, `final_deliver dt_ms=0`), осталась без изменений по инварианту 4.
+- Фикс: `LiveTranscriber.last_interim`/`preview()` (после фильтров отказов и
+  не-речи), `daemon_fallback_text` для `.Failed`/`.FinalizeTimeout` в
+  `FINALIZING`, `daemon_replay_needed` не реплеит на стопе при наличии текста,
+  `daemon_begin_replay` переоткрывает OSD (`FINALIZING` → «Расшифровка…»),
+  убран лишний WS-probe после `quit` (двойной `event=replay`). Источник:
+  journal 31.12 16:37:53–16:41:04, `src/live.blood`, `src/daemon.blood`,
+  `src/main.blood`, `docs/wire-contract.md` §9.9, `blood test` 76/76.
+
 ## 2026-12-29 — частый 1011: high demand на gemini-transcribe-live-1
 - Симптом: WS закрывается `1011` в случайный момент (и через 2 с, и на 25-й,
   и после стопа); текст теряется, фразу приходится диктовать заново.

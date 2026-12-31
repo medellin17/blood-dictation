@@ -904,3 +904,21 @@ Blood requires Clang 16+»). Причина: без компилятора `bloo
   error-путь/последний `inputTranscription`. Источник: journal 18:16:44 /
   18:36:53 / 18:37:00, `docs/plan-pcm-replay.md`, `src/main.blood`,
   `src/daemon.blood`, `src/main_tests.blood`, `src/daemon_tests.blood`.
+   Обновление 2026-12-31: при 1011 на стопе (`FINALIZING`) с уже распознанным
+   текстом реплей не запускается — `daemon_replay_needed` пропускает его, а
+   `.Failed` доставляет `daemon_fallback_text`; если реплей всё же нужен,
+   `daemon_begin_replay` переоткрывает OSD в состоянии `FINALIZING`
+   (спиннер «Расшифровка…»), а не оставляет экран пустым. Источник: journal
+   31.12 16:37:53–16:41:04, `src/live.blood`, `src/daemon.blood`,
+   `src/main.blood`, `src/live_tests.blood`, `src/daemon_tests.blood`,
+   `src/main_tests.blood`.
+- **Запасной текст из interim (2026-12-31):** `LiveTranscriber.last_interim`
+   хранит последний принятый `interimInputTranscription` (после фильтров
+   `live_is_assistant_refusal` / `live_is_non_speech`; сбрасывается в `start` и
+   `restart`). `daemon_fallback_text` возвращает `doc`, иначе `last_interim`;
+   в `FINALIZING` при `.FinalizeTimeout` и `.Failed`/`.FailedTerminal`
+   вставляется именно он. Превью больше не выбрасывается при обрыве WS до
+   `turnComplete` (1011 high demand на длинной диктовке), поэтому вместо
+   минутного PCM-реплея текст вставляется сразу. Источник: journal 31.12
+   16:40:09–16:41:04, `src/live.blood:452-484`, `src/daemon.blood`,
+   `src/main.blood`, `blood test` 76/76.

@@ -110,6 +110,10 @@ pub struct LiveTranscriber {
     /// Текущий текст сессии: SMART — замещение, VERBATIM — конкатенация
     /// (docs/wire-contract.md §3, gemini_live_transcribe.py:225-234).
     priv doc: str,
+    /// Последний принятый interim-предпросмотр (после фильтров отказов и
+    /// не-речи). Используется как текст при обрыве сессии до inputTranscription:
+    /// превью уже показывает всю фразу, перегонять аудио заново не нужно.
+    priv last_interim: str,
     /// Последнее неопознанное сообщение сервера (ни setupComplete, ни
     /// serverContent — например {"error":...}). Копия для диагностики.
     priv unknown: str,
@@ -133,6 +137,7 @@ pub fn LiveTranscriber.new(key: str, mode: str) -> LiveTranscriber {
         finalized: false,
         pending: Vec.new<LiveEvent>(),
         doc: "",
+        last_interim: "",
         unknown: "",
         close_reason: "",
     }
@@ -144,6 +149,10 @@ pub fn LiveTranscriber.current_phase(t: LiveTranscriber) -> LivePhase { t.phase 
 /// Текущий текст сессии (SMART-буфер); при таймауте финализации демон
 /// вставляет именно его (таблица состояний PLAN).
 pub fn LiveTranscriber.text(t: LiveTranscriber) -> str { t.doc.clone() }
+
+/// Последний принятый interim-предпросмотр (запасной текст при обрыве до
+/// inputTranscription). Пустой, если сервер не присылал речь.
+pub fn LiveTranscriber.preview(t: LiveTranscriber) -> str { t.last_interim.clone() }
 
 /// Последнее неопознанное сообщение сервера (ни setupComplete, ни
 /// serverContent — например {"error":...}); "" если таких не было.
@@ -293,6 +302,7 @@ pub fn LiveTranscriber.start(mut t: LiveTranscriber) needs { std.sys.Random } fa
     t.finalized = false
     t.pending = Vec.new<LiveEvent>()
     t.doc = ""
+    t.last_interim = ""
     t.unknown = ""
     t.close_reason = ""
     std.text.clear(mut t.json)
@@ -321,6 +331,7 @@ pub fn LiveTranscriber.restart(mut t: LiveTranscriber) -> Option<LiveError> need
     t.finalized = false
     t.pending = Vec.new<LiveEvent>()
     t.doc = ""
+    t.last_interim = ""
     t.unknown = ""
     t.close_reason = ""
     std.text.clear(mut t.json)
@@ -458,6 +469,7 @@ priv fn live_handle_text(mut t: LiveTranscriber, text: str) needs { std.sys.Rand
             std.json.Bad { .. } => fail LiveError.MalformedServer,
         }
         if !live_is_assistant_refusal(txt) && !live_is_non_speech(txt) {
+            t.last_interim = txt.clone()
             t.pending.push(LiveEvent.Interim(txt))
         }
     }

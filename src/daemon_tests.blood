@@ -636,6 +636,121 @@ test "handle: WS close in FINALIZING pastes accumulated transcript" {
     assert closes == 1
 }
 
+test "handle: WS close in FINALIZING pastes last interim when doc empty" {
+    let ust = std.sync.Shared.new_mutex<UiFakeState>(UiFakeState {})
+    let uh = ust.share()
+    let fst = std.sync.Shared.new_mutex<FocusFakeState>(FocusFakeState {})
+    let fh = fst.share()
+    let pst = std.sync.Shared.new_mutex<PcmFakeState>(PcmFakeState {})
+    let ph = pst.share()
+    let sst = std.sync.Shared.new_mutex<SinkFakeState>(SinkFakeState {})
+    let sh = sst.share()
+    defer std.sync.Shared.release_mutex<UiFakeState>(move ust)
+    defer std.sync.Shared.release_mutex<FocusFakeState>(move fst)
+    defer std.sync.Shared.release_mutex<PcmFakeState>(move pst)
+    defer std.sync.Shared.release_mutex<SinkFakeState>(move sst)
+    provide {
+        UiFixture(move uh),
+        FocusFixture(move fh),
+        SinkFixture(move sh),
+        PcmFixture(move ph),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Fixed,
+    } {
+        std.sync.Shared.with_mutex<FocusFakeState, ()>(fst, |mut s: FocusFakeState| { s.addr = "0xabcd" })
+        let d = daemon_new("k", "SMART", SESSION_PCM_BYTES)
+        daemon_handle(mut d, .Toggle)
+        test_ready_live(mut d)
+        daemon_handle(mut d, .Ready)
+        // inputTranscription не пришёл (1011 до turnComplete), но превью есть.
+        d.live.last_interim = "вся надиктованная фраза"
+        daemon_handle(mut d, .Toggle)
+        assert daemon_state(d) is .Finalizing
+        daemon_handle(mut d, .Failed(.Closed { code: 1011 }))
+        assert daemon_state(d) is .Idle
+    }
+    let delivers: u64 = std.sync.Shared.with_mutex<SinkFakeState, u64>(sst, |mut s: SinkFakeState| -> u64 { s.deliver_calls })
+    let last_text: str = std.sync.Shared.with_mutex<SinkFakeState, str>(sst, |mut s: SinkFakeState| -> str { s.last_text.clone() })
+    let errors: u64 = std.sync.Shared.with_mutex<UiFakeState, u64>(ust, |mut s: UiFakeState| -> u64 { s.error_count })
+    assert delivers == 1
+    assert last_text == "вся надиктованная фраза"
+    assert errors == 0
+}
+
+test "handle: FinalizeTimeout in FINALIZING pastes last interim when doc empty" {
+    let ust = std.sync.Shared.new_mutex<UiFakeState>(UiFakeState {})
+    let uh = ust.share()
+    let fst = std.sync.Shared.new_mutex<FocusFakeState>(FocusFakeState {})
+    let fh = fst.share()
+    let pst = std.sync.Shared.new_mutex<PcmFakeState>(PcmFakeState {})
+    let ph = pst.share()
+    let sst = std.sync.Shared.new_mutex<SinkFakeState>(SinkFakeState {})
+    let sh = sst.share()
+    defer std.sync.Shared.release_mutex<UiFakeState>(move ust)
+    defer std.sync.Shared.release_mutex<FocusFakeState>(move fst)
+    defer std.sync.Shared.release_mutex<PcmFakeState>(move pst)
+    defer std.sync.Shared.release_mutex<SinkFakeState>(move sst)
+    provide {
+        UiFixture(move uh),
+        FocusFixture(move fh),
+        SinkFixture(move sh),
+        PcmFixture(move ph),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Fixed,
+    } {
+        std.sync.Shared.with_mutex<FocusFakeState, ()>(fst, |mut s: FocusFakeState| { s.addr = "0xabcd" })
+        let d = daemon_new("k", "SMART", SESSION_PCM_BYTES)
+        daemon_handle(mut d, .Toggle)
+        test_ready_live(mut d)
+        daemon_handle(mut d, .Ready)
+        d.live.last_interim = "текст из превью"
+        daemon_handle(mut d, .Toggle)
+        assert daemon_state(d) is .Finalizing
+        daemon_handle(mut d, .FinalizeTimeout)
+        assert daemon_state(d) is .Idle
+    }
+    let delivers: u64 = std.sync.Shared.with_mutex<SinkFakeState, u64>(sst, |mut s: SinkFakeState| -> u64 { s.deliver_calls })
+    let last_text: str = std.sync.Shared.with_mutex<SinkFakeState, str>(sst, |mut s: SinkFakeState| -> str { s.last_text.clone() })
+    assert delivers == 1
+    assert last_text == "текст из превью"
+}
+
+test "handle: replay reopens OSD in FINALIZING working state" {
+    let ust = std.sync.Shared.new_mutex<UiFakeState>(UiFakeState {})
+    let uh = ust.share()
+    let fst = std.sync.Shared.new_mutex<FocusFakeState>(FocusFakeState {})
+    let fh = fst.share()
+    let pst = std.sync.Shared.new_mutex<PcmFakeState>(PcmFakeState {})
+    let ph = pst.share()
+    let sst = std.sync.Shared.new_mutex<SinkFakeState>(SinkFakeState {})
+    let sh = sst.share()
+    defer std.sync.Shared.release_mutex<UiFakeState>(move ust)
+    defer std.sync.Shared.release_mutex<FocusFakeState>(move fst)
+    defer std.sync.Shared.release_mutex<PcmFakeState>(move pst)
+    defer std.sync.Shared.release_mutex<SinkFakeState>(move sst)
+    provide {
+        UiFixture(move uh),
+        FocusFixture(move fh),
+        SinkFixture(move sh),
+        PcmFixture(move ph),
+        std.sys.Random.Fixed,
+        std.sys.Clock.Fixed,
+    } {
+        let d = daemon_new("k", "SMART", SESSION_PCM_BYTES)
+        daemon_handle(mut d, .Toggle)
+        test_ready_live(mut d)
+        daemon_handle(mut d, .Ready)
+        daemon_handle(mut d, .Toggle)
+        assert daemon_state(d) is .Finalizing
+        daemon_handle(mut d, .Replay)
+        assert daemon_state(d) is .Connecting
+    }
+    let spawns: u64 = std.sync.Shared.with_mutex<UiFakeState, u64>(ust, |mut s: UiFakeState| -> u64 { s.spawn_calls })
+    let last_spawn: u8 = std.sync.Shared.with_mutex<UiFakeState, u8>(ust, |mut s: UiFakeState| -> u8 { s.last_spawn_byte })
+    assert spawns == 2
+    assert last_spawn == 3u8
+}
+
 test "handle: WS close in FINALIZING without transcript — error, no paste" {
     let ust = std.sync.Shared.new_mutex<UiFakeState>(UiFakeState {})
     let uh = ust.share()

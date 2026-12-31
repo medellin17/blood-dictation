@@ -296,6 +296,15 @@ pub fn daemon_state(d: Daemon) -> DaemonState { d.state }
 /// Фаза Live-сессии (диагностика и тесты).
 pub fn daemon_phase(d: Daemon) -> LivePhase { LiveTranscriber.current_phase(d.live) }
 
+/// Текст для вставки при досрочном завершении сессии (таймаут финализации,
+/// обрыв WS до turnComplete): финальный `inputTranscription`, либо последний
+/// принятый interim-предпросмотр, если финального кадра сервер не прислал.
+pub fn daemon_fallback_text(d: Daemon) -> str {
+    let doc: str = LiveTranscriber.text(d.live)
+    if doc.len() > 0u64 { return doc }
+    LiveTranscriber.preview(d.live)
+}
+
 /// Зафиксированный адрес целевого окна.
 pub fn daemon_target(d: Daemon) -> Option<str> {
     match d.target_addr {
@@ -568,16 +577,17 @@ priv fn daemon_finalizing_effects(mut d: Daemon, event: DaemonEvent)
             daemon_deliver_or_error(mut d, text)
         },
         .FinalizeTimeout => {
-            // При таймауте вставляется последний inputTranscription (PLAN line 78).
-            let text: str = LiveTranscriber.text(d.live)
+            // При таймауте вставляется последний inputTranscription, а если его
+            // не было — последний interim-предпросмотр (PLAN line 78).
+            let text: str = daemon_fallback_text(d)
             daemon_deliver_or_error(mut d, text)
         },
         .Failed(e) | .FailedTerminal(e) => {
             // Обрыв WS (например, 1011 от Gemini) часто приходит до
-            // turnComplete: вставляем последний inputTranscription, как при
-            // FinalizeTimeout, чтобы не терять уже расшифрованную речь.
-            // Без текста — error-путь без вставки.
-            let text: str = LiveTranscriber.text(d.live)
+            // turnComplete: вставляем последний inputTranscription, а если его
+            // не было — последний interim-предпросмотр, чтобы не терять уже
+            // расшифрованную речь. Без текста — error-путь без вставки.
+            let text: str = daemon_fallback_text(d)
             if text.len() > 0u64 {
                 daemon_deliver_or_error(mut d, text)
                 return ()
@@ -617,13 +627,15 @@ priv fn daemon_close_mic(mut d: Daemon) -> bool needs { PcmDevice } {
     r
 }
 
-/// Реплей записанного PCM в свежую Live-сессию: закрыть ALSA и OSD,
+/// Реплей записанного PCM в свежую Live-сессию: закрыть ALSA, переоткрыть OSD
+/// в состоянии FINALIZING (спиннер «Расшифровка…» — реплей не тихий),
 /// сбросить протокольное состояние (новый nonce, пустой queue/doc),
 /// сохранить целевое окно и сбросить дедлайн/лимит reconnect-attempt'ов.
 priv fn daemon_begin_replay(mut d: Daemon) -> Option<LiveError>
     needs { UiBridge, PcmDevice, std.sys.Random, std.sys.Clock } {
     let _cl: bool = daemon_close_mic(mut d)
     UiBridge.close()
+    let _sp: bool = UiBridge.spawn(.Finalizing, "")
     let lerr: Option<LiveError> = try { LiveTranscriber.start(mut d.live)?; Option.None } catch {
         err => Option.Some(err)
     }
